@@ -1,0 +1,95 @@
+# brewd
+
+One service on the Pi: it keeps a Bluetooth connection to the Bookoo, records every brew into
+SQLite, works out phases (bloom/pours/drawdown, preinfusion, steep/press), scores brews against
+recipes, and serves it all to Claude as an MCP connector.
+
+```
+Bookoo ──BLE──▶ brewd (Pi: SQLite + MCP on 127.0.0.1:8765) ◀── Tailscale Funnel (HTTPS :443) ◀── Claude
+```
+
+## 1. Install on the Pi
+
+```bash
+# copy brewd.zip to the Pi (e.g. scp brewd.zip pi@<pi-ip>:~), then:
+cd ~ && unzip brewd.zip && cd brewd
+bash install.sh
+```
+This sets up a venv, generates a token in `brewd.env`, installs the `brewd` systemd service
+and a nightly DB backup. It ends with `{"ok":true,"scale_connected":...}` and prints your token.
+
+Close the BOOKOO phone app and wake the scale. Within ~15 s:
+```bash
+journalctl -u brewd -f        # expect: "connecting to BOOKOO_SC_U..." then "connected"
+curl -s localhost:8765/health # scale_connected: true
+```
+
+## 2. Expose it with Tailscale Funnel
+
+Claude connects from Anthropic's cloud, so the URL must be public HTTPS on port 443.
+Funnel does that without opening your router; the token keeps it private.
+
+```bash
+curl -fsSL https://tailscale.com/install.sh | sh
+sudo tailscale up                     # open the printed link, log in
+sudo tailscale funnel --bg 8765       # first time: follow the link to enable HTTPS + Funnel
+tailscale funnel status               # shows https://<pi-name>.<tailnet>.ts.net
+```
+
+Put that hostname (no `https://`) into `brewd.env` and restart:
+```bash
+nano ~/brewd/brewd.env                # BREWD_PUBLIC_HOST=<pi-name>.tailXXXX.ts.net
+sudo systemctl restart brewd
+```
+
+Test from your laptop/phone (off the tailnet is fine):
+```bash
+curl https://<host>/health                                   # {"ok":true,...}
+curl -X POST https://<host>/mcp                              # 401 — good, token required
+```
+Public DNS for a new Funnel name can take up to ~10 min.
+
+## 3. Add to Claude
+
+Claude → Customize → Connectors → **+** → *Add custom connector*
+- URL: `https://<host>/mcp`
+- Authentication: no OAuth; add a **request header** `Authorization` = `Bearer <your token>`
+
+Then try: *"what's my scale reading?"*
+
+## Daily use (just talk to Claude)
+
+- *"Save a recipe: V60 NEO, 15 g, 250 g water at 94 °C, bloom 50 g at 0:00, pour to 150 g at 0:45,
+  to 250 g at 1:15, done by 3:00. Timemore 64S at 7.2, Comp Safe water."*
+- *"Arm the V60 recipe with the Kenya Kiambu, grind 7.0"* → brew; it's tagged automatically.
+- *"Arm it and start the timer"* → resets, tares and starts the scale for you.
+- *"How did that brew go vs the recipe?"* · *"Last shot was 18 g in, sour, 3/5"*
+- *"Compare my last 5 Switch brews"* · *"Best-rated washed coffees this month and their grind"*
+
+Brewing without arming is fine: the method is auto-detected (espresso / pour-over / AeroPress),
+and you can correct it after: *"that was the Switch"*.
+
+## What's on the scale (detection assumes this)
+
+| Method | On the scale | Notes |
+|---|---|---|
+| Espresso | cup only, tared | time-to-first-drip = first 0.5 g |
+| Pour-over / Switch | brewer + server, tared | drawdown end = when you stop the timer |
+| AeroPress | AeroPress on server, tared | press shows as extra grams (force) |
+
+## Tools exposed
+
+`scale_status` · `arm_brew` · `disarm` · `scale_command` · `save_recipe` · `list_recipes` ·
+`save_library_item` (bean/water/gear) · `list_library` · `list_brews` · `get_brew` ·
+`annotate_brew` · `brew_stats`
+
+## Ops
+
+```bash
+sudo systemctl restart brewd       # after editing code/env
+journalctl -u brewd -n 100         # logs
+~/brewd/.venv/bin/python ~/brewd/brewd.py --reprocess   # re-run phase detection after improving phases.py
+sqlite3 ~/brewd/brews.db 'select id, started_at, method, metrics from brews order by id desc limit 5'
+```
+Backups: `~/brewd/backups/` (nightly, 14 days). The token lives in `~/brewd/brewd.env`.
+Rotate it by editing the file, restarting, and updating the header in Claude.

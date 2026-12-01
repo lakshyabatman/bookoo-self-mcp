@@ -1,0 +1,16 @@
+# secrets + runtime data (live on the Pi only)
+brewd.env
+*.db
+*.db-wal
+*.db-shm
+backups/
+spool/
+
+# local agent context (host names, scale address, personal gear)
+.claude/
+
+# python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/

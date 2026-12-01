@@ -1,0 +1,4 @@
+bleak>=3.0,<4
+mcp>=2.3,<3
+uvicorn>=0.30
+starlette>=1.0
