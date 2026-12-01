@@ -150,7 +150,9 @@ mcp = MCPServer(
         "captured automatically from timer start to stop. Weights in g, flow in g/s, times in s. "
         "Pour-over weight = water poured (drawdown end is when the user stops the timer). "
         "AeroPress press force shows as extra grams. Unknown beans/waters/gear named in any tool are "
-        "created automatically."),
+        "created automatically. scale_setting changes the dose, beep, auto-off and flow smoothing; "
+        "the scale's weight/flow/ratio mode cannot be changed over Bluetooth — the user must press "
+        "the button on the scale."),
 )
 
 
@@ -176,14 +178,14 @@ async def arm_brew(recipe: str | None = None, method: str | None = None, bean: s
     if method and method not in METHODS:
         return {"error": f"method must be one of {METHODS}"}
     with db.tx() as con:
-        rid = None
+        rid, recipe_dose = None, None
         if recipe:
-            r = con.execute("SELECT id FROM recipes WHERE slug = ? OR lower(name) = lower(?)",
+            r = con.execute("SELECT id, dose_g FROM recipes WHERE slug = ? OR lower(name) = lower(?)",
                             (recipe, recipe)).fetchone()
             if not r:
                 return {"error": f"no recipe '{recipe}'",
                         "recipes": [x["slug"] for x in con.execute("SELECT slug FROM recipes")]}
-            rid = r["id"]
+            rid, recipe_dose = r["id"], r["dose_g"]
         ctx = {k: v for k, v in dict(method=method, bean=bean, water=water, grinder=grinder,
                                        brewer=brewer, grind_setting=grind_setting, dose_g=dose_g,
                                        water_temp_c=water_temp_c, notes=notes).items() if v is not None}
@@ -192,6 +194,13 @@ async def arm_brew(recipe: str | None = None, method: str | None = None, bean: s
                      (now() + timedelta(minutes=expires_min)).isoformat()))
     res = {"armed": True, "recipe": recipe, "context": ctx, "expires_in_min": expires_min,
            "scale": scale.status()}
+    dose = dose_g if dose_g is not None else recipe_dose
+    if dose:                                   # so the scale can show a ratio; harmless otherwise
+        try:
+            await scale.send(bk.set_dose(dose))
+            res["dose_pushed"] = dose
+        except RuntimeError as e:
+            res["dose_pushed"] = str(e)
     if start_timer:
         try:
             await scale.send(bk.RESET_TIMER, bk.TARE_AND_START)
@@ -222,6 +231,33 @@ async def scale_command(action: str) -> dict:
         return {"error": str(e)}
     await asyncio.sleep(0.5)
     return {"ok": True, **scale.status()}
+
+
+@mcp.tool()
+async def scale_setting(dose_g: float | None = None, beep: int | None = None,
+                        auto_off_min: int | None = None,
+                        flow_smoothing: bool | None = None) -> dict:
+    """Change scale settings; pass only what you want to change. dose_g (0.1-999.9) is the powder
+    weight the scale uses to show a live ratio — set it when brewing in ratio mode. beep 0-5,
+    auto_off_min 5-30 (raise it to stop the scale sleeping during a long prep).
+    The working mode (weight / flow / ratio) CANNOT be set over Bluetooth — the scale has no
+    command for it, so the user has to press the button. dose_g needs Ultra firmware V4.0.0+."""
+    packets, applied = [], {}
+    if dose_g is not None:
+        packets.append(bk.set_dose(dose_g)); applied["dose_g"] = dose_g
+    if beep is not None:
+        packets.append(bk.set_beep(beep)); applied["beep"] = beep
+    if auto_off_min is not None:
+        packets.append(bk.set_auto_off(auto_off_min)); applied["auto_off_min"] = auto_off_min
+    if flow_smoothing is not None:
+        packets.append(bk.set_flow_smoothing(flow_smoothing)); applied["flow_smoothing"] = flow_smoothing
+    if not packets:
+        return {"error": "pass at least one of dose_g, beep, auto_off_min, flow_smoothing"}
+    try:
+        await scale.send(*packets)
+    except RuntimeError as e:
+        return {"error": str(e)}
+    return {"ok": True, "applied": applied, **scale.status()}
 
 
 @mcp.tool()

@@ -1,4 +1,5 @@
-"""Bookoo Themis BLE protocol (per BooKooCode/OpenSource bookoo_mini_scale/protocols.md).
+"""Bookoo Themis BLE protocol (per BooKooCode/OpenSource, bookoo_mini_scale/protocols.md
+plus bookoo_ultra_scale/protocols.md — the Ultra has extra opcodes the Mini lacks).
 
 Service 0x0FFE
   0xFF11  notify  20-byte status packet (~10 Hz)
@@ -7,6 +8,10 @@ Service 0x0FFE
 All packets: last byte = XOR of every preceding byte.
 Note: weight and timer are 24-bit big-endian. pybookoo/aiobookoo read only 16 bits,
 which wraps at 655.35 g / 65.5 s — fine for espresso, wrong for pour-over.
+
+There is no command to change the working mode (weight / flow / ratio): neither spec
+defines one and the status packet has no mode field, so it can't even be read back.
+Mode is selected with the physical button only — don't go looking for an opcode.
 """
 from __future__ import annotations
 
@@ -47,6 +52,12 @@ def set_auto_off(minutes: int) -> bytes:    # 5..30
 
 def set_flow_smoothing(on: bool) -> bytes:
     return _cmd(0x08, 1 if on else 0, 0)
+
+
+def set_dose(grams: float) -> bytes:
+    """Powder weight, so the scale can show a live ratio. Ultra only, firmware V4.0.0+."""
+    tenths = max(1, min(9999, int(round(grams * 10))))      # spec range 0.1 .. 999.9 g
+    return _cmd(0x0D, tenths >> 8, tenths & 0xFF)
 
 
 def _sign(b: int) -> int:

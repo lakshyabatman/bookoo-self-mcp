@@ -32,6 +32,21 @@ def test_protocol_roundtrip():
     assert bk.TARE.hex() == "030a01000008" and bk.RESET_TIMER.hex() == "030a0600000f"
 
 
+def test_setting_commands():
+    assert bk.set_dose(18.0).hex() == "030a0d00b4b0"        # 180 tenths
+    assert bk.set_dose(15.5).hex() == "030a0d009b9f"
+    assert bk.set_dose(0.05)[3:5] == b"\x00\x01"            # clamped to 0.1 g
+    assert bk.set_dose(1500)[3:5] == b"\x27\x0f"            # clamped to 999.9 g
+    for c in (bk.set_dose(18), bk.set_beep(3), bk.set_auto_off(30), bk.set_flow_smoothing(True)):
+        assert len(c) == 6 and bk.xor(c[:-1]) == c[-1]
+    assert bk.set_beep(99)[4] == 5 and bk.set_auto_off(1)[4] == 5    # ranges clamped
+
+
+def test_settings_need_a_connected_scale(brewd):
+    assert "error" in asyncio.run(brewd.scale_setting())                 # nothing to change
+    assert "not connected" in asyncio.run(brewd.scale_setting(dose_g=18))["error"]
+
+
 def test_espresso_autodetect(brewd):
     import sim
     bid = brewd.save_brew("2026-12-01T10:00:00+00:00", sim.run_session("espresso")[1])

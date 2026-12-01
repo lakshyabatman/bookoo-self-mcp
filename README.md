@@ -66,8 +66,14 @@ Then try: *"what's my scale reading?"*
 - *"How did that brew go vs the recipe?"* · *"Last shot was 18 g in, sour, 3/5"*
 - *"Compare my last 5 Switch brews"* · *"Best-rated washed coffees this month and their grind"*
 
+- *"Quieten the scale"* · *"Stop the scale sleeping while I prep"* (raises auto-off to 30 min)
+
 Brewing without arming is fine: the method is auto-detected (espresso / pour-over / AeroPress),
 and you can correct it after: *"that was the Switch"*.
+
+Arming also pushes the dose to the scale, so if you've put it in **ratio mode** it shows the live
+ratio without you keying the dose in. The scale's mode itself (weight / flow / ratio) can only be
+changed with the button on the scale — there's no Bluetooth command for it.
 
 ## What's on the scale (detection assumes this)
 
@@ -79,9 +85,9 @@ and you can correct it after: *"that was the Switch"*.
 
 ## Tools exposed
 
-`scale_status` · `arm_brew` · `disarm` · `scale_command` · `save_recipe` · `list_recipes` ·
-`save_library_item` (bean/water/gear) · `list_library` · `list_brews` · `get_brew` ·
-`annotate_brew` · `brew_stats`
+`scale_status` · `arm_brew` · `disarm` · `scale_command` · `scale_setting` · `save_recipe` ·
+`list_recipes` · `save_library_item` (bean/water/gear) · `list_library` · `list_brews` ·
+`get_brew` · `annotate_brew` · `brew_stats`
 
 ## Ops
 
