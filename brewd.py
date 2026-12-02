@@ -60,14 +60,20 @@ def _store_derived(con, brew_id: int, samples: list, method: str, recipe: dict |
                    dose_g: float | None) -> dict:
     phases, metrics = ph.analyze(samples, method)
     adh = ph.adherence(recipe, phases, metrics, dose_g)
+    if n := len(ph.suspects(samples)):
+        metrics["suspect_spikes"] = n          # so list_brews shows a brew worth cleaning
     con.execute("DELETE FROM phases WHERE brew_id = ?", (brew_id,))
     con.executemany(
         "INSERT INTO phases (brew_id, seq, kind, start_ms, end_ms, water_g, avg_flow_gps) "
         "VALUES (?,?,?,?,?,?,?)",
         [(brew_id, p["seq"], p["kind"], p["start_ms"], p["end_ms"], p["water_g"], p["avg_flow_gps"])
          for p in phases])
-    con.execute("UPDATE brews SET metrics = ?, adherence = ?, detector_version = ? WHERE id = ?",
-                (json.dumps(metrics), json.dumps(adh) if adh else None, ph.DETECTOR_VERSION, brew_id))
+    # duration/final weight live here too, so excluding a spike corrects them on re-derive.
+    con.execute("UPDATE brews SET metrics = ?, adherence = ?, detector_version = ?, "
+                "duration_s = ?, final_weight_g = ? WHERE id = ?",
+                (json.dumps(metrics), json.dumps(adh) if adh else None, ph.DETECTOR_VERSION,
+                 samples[-1][0] if samples else None,
+                 round(max(w for _, w, _ in samples[-20:]), 1) if samples else None, brew_id))
     return metrics
 
 
@@ -101,9 +107,49 @@ def save_brew(started_at: str, samples: list) -> int:
     return brew_id
 
 
-def _samples(con, brew_id: int) -> list:
+MAX_EXCLUSIONS = 50        # a brew needs a handful at most; a huge list is a caller bug
+MIN_KEPT_SAMPLES = 20      # refuse to hollow a brew out to nothing
+
+
+def excluded_ranges(brew: dict | None) -> list[dict]:
+    rs = ((brew or {}).get("params") or {}).get("excluded_ranges") or []
+    return [r for r in rs if isinstance(r, dict) and "from_ms" in r and "to_ms" in r]
+
+
+def _parse_ranges(ranges) -> tuple[list[dict], str | None]:
+    """Validate caller-supplied exclusion windows. Returns (ranges, error) — these come from the
+    model, so bad shapes are expected and must read back as an error, not a traceback."""
+    if ranges is None:
+        return [], None
+    if not isinstance(ranges, list):
+        return [], "ranges must be a list of {from_s, to_s}"
+    out = []
+    for r in ranges:
+        if not isinstance(r, dict):
+            return [], f"each range must be an object with from_s and to_s, got {type(r).__name__}"
+        try:
+            a, b = float(r["from_s"]), float(r["to_s"])
+        except (KeyError, TypeError, ValueError):
+            return [], "each range needs numeric from_s and to_s (seconds)"
+        if b <= a:
+            return [], f"to_s must be after from_s (got from_s={a}, to_s={b})"
+        out.append({"from_ms": int(a * 1000), "to_ms": int(b * 1000),
+                    "reason": str(r.get("reason") or "excluded by user")[:200]})
+    return out, None
+
+
+def _samples(con, brew_id: int, brew: dict | None = None) -> list:
+    """Raw samples minus any ranges the user has excluded (a knocked scale, a swirl).
+
+    Raw rows are never touched — exclusion lives in `brews.params`, so every derived number
+    re-computes from the cleaned curve and the edit stays reversible.
+    """
+    if brew is None:
+        brew = db.row(con.execute("SELECT params FROM brews WHERE id = ?", (brew_id,)).fetchone())
+    drop = excluded_ranges(brew)
     return [[r["t_ms"] / 1000, r["weight_g"], r["flow_gps"]] for r in
-            con.execute("SELECT * FROM samples WHERE brew_id = ? ORDER BY t_ms", (brew_id,))]
+            con.execute("SELECT * FROM samples WHERE brew_id = ? ORDER BY t_ms", (brew_id,))
+            if not any(x["from_ms"] <= r["t_ms"] <= x["to_ms"] for x in drop)]
 
 
 def reprocess(brew_id: int | None = None) -> int:
@@ -113,7 +159,15 @@ def reprocess(brew_id: int | None = None) -> int:
             b = db.row(con.execute("SELECT * FROM brews WHERE id = ?", (i,)).fetchone())
             recipe = db.row(con.execute("SELECT * FROM recipes WHERE id = ?",
                                         (b["recipe_id"],)).fetchone()) if b["recipe_id"] else None
-            _store_derived(con, i, _samples(con, i), b["method"], recipe, b["dose_g"])
+            s = _samples(con, i, b)
+            method = b["method"]
+            if b["method_source"] == "auto" and s:
+                # an auto-detected method is derived too, so excluding a spike that fooled
+                # classify() must be able to correct it. A method set by user/recipe stands.
+                method = ph.classify(s)
+                if method != b["method"]:
+                    con.execute("UPDATE brews SET method = ? WHERE id = ?", (method, i))
+            _store_derived(con, i, s, method, recipe, b["dose_g"])
     return len(ids)
 
 
@@ -355,12 +409,83 @@ async def get_brew(brew_id: int | None = None, curve_points: int = 30) -> dict:
         d = brew_out(db.row(r))
         d["phases"] = [{k: p[k] for k in ("kind", "start_ms", "end_ms", "water_g", "avg_flow_gps")}
                        for p in con.execute("SELECT * FROM phases WHERE brew_id = ? ORDER BY seq", (r["id"],))]
+        s = _samples(con, r["id"], d)
+        if sus := ph.suspects(s):
+            d["suspects"] = sus            # offer clean_brew; nothing is changed until asked
+        if excl := excluded_ranges(d):
+            d["excluded_ranges"] = excl
         if curve_points > 0:
-            s = _samples(con, r["id"])
             step = max(1, len(s) // curve_points)
             d["curve"] = [[round(t, 1), w, f] for t, w, f in s[::step]]
             d["curve_columns"] = ["t_s", "weight_g", "flow_gps"]
     return d
+
+
+@mcp.tool()
+async def clean_brew(brew_id: int | None = None, ranges: list[dict] | None = None,
+                     auto: bool = False, undo: bool = False) -> dict:
+    """Drop artefact samples from a brew curve — a knocked scale or a swirled brewer leaves a spike
+    that skews the metrics and can even make the method detect wrong. `auto=True` excludes
+    everything get_brew reported under "suspects"; `ranges` takes explicit [{"from_s":..,"to_s":..}]
+    windows; `undo=True` restores everything previously excluded. Raw samples are never deleted, so
+    this is always reversible, and phases/metrics are re-derived straight after."""
+    if undo and (ranges or auto):
+        return {"error": "undo=True clears every exclusion; don't combine it with ranges or auto"}
+    new, bad = _parse_ranges(ranges)
+    if bad:
+        return {"error": bad}
+    with db.tx() as con:
+        row = con.execute("SELECT * FROM brews WHERE id = ?" if brew_id else
+                          "SELECT * FROM brews ORDER BY started_at DESC LIMIT 1",
+                          (brew_id,) if brew_id else ()).fetchone()
+        if not row:
+            return {"error": "no such brew"}
+        brew = db.row(row)
+        brew_id = brew["id"]
+        before = brew.get("metrics") or {}
+        found = ph.suspects(_samples(con, brew_id, brew))
+        keep = [] if undo else excluded_ranges(brew) + new + (found if auto else [])
+        keep = list({(r["from_ms"], r["to_ms"]): r for r in keep}.values())   # drop repeats
+        if not undo and not keep:
+            return {"error": "nothing to exclude — pass ranges=[{from_s,to_s}] or auto=True",
+                    "suspects": found}
+        if len(keep) > MAX_EXCLUSIONS:
+            return {"error": f"too many exclusions ({len(keep)}); max {MAX_EXCLUSIONS}"}
+        if len(_samples(con, brew_id, {"params": {"excluded_ranges": keep}})) < MIN_KEPT_SAMPLES:
+            return {"error": "that would exclude almost the whole brew — delete_brew it instead",
+                    "samples_that_would_remain":
+                        len(_samples(con, brew_id, {"params": {"excluded_ranges": keep}}))}
+        params = {k: v for k, v in (brew.get("params") or {}).items() if k != "excluded_ranges"}
+        if keep:
+            params["excluded_ranges"] = keep
+        con.execute("UPDATE brews SET params = ? WHERE id = ?",
+                    (json.dumps(params) if params else None, brew_id))
+    reprocess(brew_id)
+    after = await get_brew(brew_id, curve_points=0)
+    with db.tx() as con:
+        raw = con.execute("SELECT count(*) c FROM samples WHERE brew_id = ?", (brew_id,)).fetchone()["c"]
+        kept = len(_samples(con, brew_id))
+    return {"brew_id": brew_id, "excluded_ranges": keep, "samples_dropped": raw - kept,
+            "samples_kept": kept, "metrics_before": before, "metrics_after": after.get("metrics"),
+            "method_before": brew.get("method"), "method_now": after.get("method")}
+
+
+@mcp.tool()
+async def delete_brew(brew_id: int) -> dict:
+    """Permanently delete one brew and its samples. This CANNOT be undone, so only call it for a
+    brew the user has actually asked to remove (a mistrigger, a test, a duplicate) — and confirm
+    first if they're asking for several at once. brew_id is required: there is deliberately no
+    way to delete everything in one call."""
+    with db.tx() as con:
+        brew = db.row(con.execute(BREW_SELECT + " WHERE b.id = ?", (brew_id,)).fetchone())
+        if not brew:
+            return {"error": f"no brew {brew_id}"}
+        n = con.execute("SELECT count(*) c FROM samples WHERE brew_id = ?", (brew_id,)).fetchone()["c"]
+        con.execute("DELETE FROM brews WHERE id = ?", (brew_id,))      # samples/phases cascade
+    log.info("deleted brew %s (%s)", brew_id, brew.get("started_at"))
+    return {"deleted": True, "brew_id": brew_id, "started_local": local(brew.get("started_at")),
+            "method": brew.get("method"), "final_weight_g": brew.get("final_weight_g"),
+            "samples_removed": n, "undo": "not possible — the samples are gone"}
 
 
 @mcp.tool()

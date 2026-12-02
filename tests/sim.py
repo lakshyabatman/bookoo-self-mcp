@@ -30,6 +30,11 @@ def curve(kind):
             add(t, w, f)
     return pts
 
+def with_spike(samples, at_s, g=25.0, dur_s=0.6):
+    """Knock the scale or swirl the brewer: the weight jumps for a moment, then returns."""
+    return [[t, round(w + g, 2) if at_s <= t <= at_s + dur_s else w, f] for t, w, f in samples]
+
+
 def run_session(kind):
     sc.STALL_S, sc.SETTLE_S = 0.05, 0.05
     s = sc.Session()

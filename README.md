@@ -67,9 +67,15 @@ Then try: *"what's my scale reading?"*
 - *"Compare my last 5 Switch brews"* · *"Best-rated washed coffees this month and their grind"*
 
 - *"Quieten the scale"* · *"Stop the scale sleeping while I prep"* (raises auto-off to 30 min)
+- *"I knocked the scale at 2:30 — clean that up"* · *"Delete that brew, it was a mistrigger"*
 
 Brewing without arming is fine: the method is auto-detected (espresso / pour-over / AeroPress),
 and you can correct it after: *"that was the Switch"*.
+
+Knock the scale or swirl the brewer and the curve gets a spike, which skews the metrics and can
+even make the method detect wrong. brewd flags those on save, so Claude can offer to drop them;
+nothing changes until you say yes. Raw samples are never deleted — exclusions are recorded, so
+cleaning is reversible and re-running detection later still works.
 
 Arming also pushes the dose to the scale, so if you've put it in **ratio mode** it shows the live
 ratio without you keying the dose in. The scale's mode itself (weight / flow / ratio) can only be
@@ -85,7 +91,8 @@ changed with the button on the scale — there's no Bluetooth command for it.
 
 ## Tools exposed
 
-`scale_status` · `arm_brew` · `disarm` · `scale_command` · `scale_setting` · `save_recipe` ·
+`scale_status` · `arm_brew` · `disarm` · `scale_command` · `scale_setting` · `clean_brew` ·
+`delete_brew` · `save_recipe` ·
 `list_recipes` · `save_library_item` (bean/water/gear) · `list_library` · `list_brews` ·
 `get_brew` · `annotate_brew` · `brew_stats`
 

@@ -74,6 +74,64 @@ def test_v60_with_recipe(brewd):
     assert asyncio.run(brewd.scale_status())["armed"] is None
 
 
+def test_clean_curves_have_no_suspects():
+    """A false positive silently throws away real data, so this is the guard that matters most."""
+    import phases as ph
+    import sim
+    for kind in ("espresso", "v60", "aeropress"):
+        assert ph.suspects(sim.run_session(kind)[1]) == [], kind
+
+
+def test_spike_is_found_and_sustained_features_are_not():
+    import phases as ph
+    import sim
+    v60 = sim.run_session("v60")[1]
+    sus = ph.suspects(sim.with_spike(v60, 150))
+    assert len(sus) == 1 and sus[0]["peak_dev_g"] == pytest.approx(30, abs=6)
+    assert sus[0]["from_ms"] == pytest.approx(150_000, abs=200)
+    # a press lasts tens of seconds, so it is never mistaken for a knock
+    assert ph.suspects(sim.run_session("aeropress")[1]) == []
+
+
+def test_spike_breaks_method_and_cleaning_fixes_it(brewd):
+    import sim
+    spiked = sim.with_spike(sim.run_session("v60")[1], 150)
+    bid = brewd.save_brew("2026-12-02T09:00:00+00:00", spiked)
+    b = asyncio.run(brewd.get_brew(bid, curve_points=0))
+    assert b["method"] == "aeropress"                      # the bug: a knock fools classify()
+    assert b["metrics"]["suspect_spikes"] == 1             # flagged at save, nothing changed yet
+    assert len(b["suspects"]) == 1
+
+    r = asyncio.run(brewd.clean_brew(bid, auto=True))
+    assert r["method_before"] == "aeropress" and r["method_now"] == "pourover"
+    assert r["samples_dropped"] == 7
+    b = asyncio.run(brewd.get_brew(bid, curve_points=0))
+    assert [p["kind"] for p in b["phases"]] == ["bloom", "bloom_rest", "pour", "rest", "pour", "drawdown"]
+    assert "suspects" not in b
+    # raw samples are never deleted, so the edit is reversible
+    assert asyncio.run(brewd.clean_brew(bid, undo=True))["method_now"] == "aeropress"
+
+
+def test_cleaning_never_overrides_a_method_you_set(brewd):
+    import sim
+    bid = brewd.save_brew("2026-12-02T09:00:00+00:00", sim.with_spike(sim.run_session("v60")[1], 150))
+    asyncio.run(brewd.annotate_brew(bid, method="switch"))
+    asyncio.run(brewd.clean_brew(bid, auto=True))
+    assert asyncio.run(brewd.get_brew(bid, curve_points=0))["method"] == "switch"
+
+
+def test_delete_brew_cascades(brewd):
+    import db
+    import sim
+    bid = brewd.save_brew("2026-12-02T09:00:00+00:00", sim.run_session("espresso")[1])
+    d = asyncio.run(brewd.delete_brew(bid))
+    assert d["deleted"] and d["samples_removed"] > 100
+    con = db.connect()
+    for table, col in (("brews", "id"), ("samples", "brew_id"), ("phases", "brew_id")):
+        assert con.execute(f"SELECT count(*) FROM {table} WHERE {col} = ?", (bid,)).fetchone()[0] == 0
+    assert "error" in asyncio.run(brewd.delete_brew(bid))
+
+
 def test_aeropress_press_detected(brewd):
     import sim
     bid = brewd.save_brew("2026-12-01T10:10:00+00:00", sim.run_session("aeropress")[1])

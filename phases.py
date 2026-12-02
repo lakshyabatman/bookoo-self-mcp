@@ -11,11 +11,18 @@ from __future__ import annotations
 
 import statistics
 
-DETECTOR_VERSION = 1
+DETECTOR_VERSION = 2
 POUR_RATE = 1.0        # g/s above this = pouring
 MIN_POUR_S = 0.8
 MERGE_GAP_S = 1.5
 PRESS_DROP_G = 15      # a "pour" whose weight later falls by this much was a press
+
+# Spike detection (knocking the scale, swirling the brewer). Deliberately conservative:
+# a false positive throws away real data, so prefer missing a small spike.
+SPIKE_WINDOW_S = 1.5   # half-width of the rolling median window
+SPIKE_MAD = 4.0        # flag |w - median| > this many MADs ...
+SPIKE_MIN_G = 3.0      # ... and at least this many grams, so scale noise never qualifies
+SPIKE_MAX_S = 2.0      # longer excursions are real brewing (e.g. an AeroPress press), not a knock
 
 
 Sample = list  # [t_s, weight_g, flow_gps]
@@ -78,6 +85,60 @@ def _press(s: list[Sample], segs: list[tuple[int, int]]) -> tuple[int, int, floa
     base = s[a][1]                                     # liquid weight before pressing
     end = next((i for i in range(peak_i, len(s)) if s[i][1] <= base + 10), len(s) - 1)
     return a, end, base, s[peak_i][1] - base
+
+
+def _rolling_median(s: list[Sample]) -> list[float]:
+    out, lo, hi = [], 0, 0
+    for t, _, _ in s:
+        while s[lo][0] < t - SPIKE_WINDOW_S:
+            lo += 1
+        while hi < len(s) and s[hi][0] <= t + SPIKE_WINDOW_S:
+            hi += 1
+        out.append(statistics.median(w for _, w, _ in s[lo:hi]))
+    return out
+
+
+def suspects(s: list[Sample]) -> list[dict]:
+    """Sample ranges that look like artefacts rather than brewing — a knocked scale or a swirl.
+
+    Hampel filter: a centred rolling median tracks the real curve even while it ramps steeply, but
+    ignores a short excursion, so anything far off that median is an artefact — up-spikes and dips
+    alike. Only *brief* excursions count, which is what keeps a real AeroPress press (tens of
+    seconds) from being mistaken for a knock. Deliberately takes no `method`: a spike can make a
+    brew classify as aeropress, so a method-based guard would shield the very spike that caused it.
+    """
+    if len(s) < 10:
+        return []
+    med = _rolling_median(s)
+    dev = [w - m for (_, w, _), m in zip(s, med)]
+    mad = statistics.median(abs(d) for d in dev) or 0.0
+    cut = max(SPIKE_MAD * mad, SPIKE_MIN_G)
+
+    # Only judge samples with a full window either side: a one-sided window lags on a steep
+    # pour and would flag the start of every brew.
+    first, last = s[0][0], s[-1][0]
+    flagged = [i for i, (t, _, _) in enumerate(s)
+               if t - first >= SPIKE_WINDOW_S and last - t >= SPIKE_WINDOW_S
+               and abs(dev[i]) > cut]
+
+    ranges: list[dict] = []
+    for i in flagged:
+        if ranges and i - ranges[-1]["_last"] <= 3:    # stitch across a sample or two of recovery
+            ranges[-1].update(_last=i, to_ms=int(s[i][0] * 1000))
+            ranges[-1]["peak_dev_g"] = max(ranges[-1]["peak_dev_g"], round(abs(dev[i]), 1))
+        else:
+            ranges.append({"from_ms": int(s[i][0] * 1000), "to_ms": int(s[i][0] * 1000),
+                           "peak_dev_g": round(abs(dev[i]), 1), "_last": i})
+    # Anything sustained is real brewing, not an artefact — an AeroPress press is the case that
+    # matters, and this is what stops it being flagged. (The median window already tracks
+    # excursions longer than itself; this makes the limit explicit rather than implied.)
+    out = []
+    for r in ranges:
+        del r["_last"]
+        if (r["to_ms"] - r["from_ms"]) / 1000 <= SPIKE_MAX_S:
+            r["reason"] = "weight jumped off the curve and came back — scale knocked or swirled"
+            out.append(r)
+    return out
 
 
 def classify(s: list[Sample]) -> str:
