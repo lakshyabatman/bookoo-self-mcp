@@ -396,3 +396,162 @@ def test_a_normal_v60_is_not_told_to_change_anything(brewd):
     out = asyncio.run(brewd.suggest_dial_in(bean="Kenya"))
     assert out["recent"][0]["drawdown_s"] > 60                  # a long tail, and that's fine
     assert [s["change"] for s in out["suggestions"]] == ["nothing"]
+
+
+# ------------------------------------------------------------------ retention sweep
+
+def _age(con, table, days, name=None):
+    """Back-date rows so the sweep sees them as old."""
+    from datetime import datetime, timedelta, timezone
+    when = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+    if name:
+        con.execute(f"UPDATE {table} SET created_at = ? WHERE lower(name) = lower(?)", (when, name))
+    else:
+        con.execute(f"UPDATE {table} SET created_at = ?", (when,))
+
+
+def test_sweep_drops_typos_but_keeps_what_a_brew_uses(brewd):
+    import db
+    import retention
+    import sim
+    asyncio.run(brewd.arm_brew(bean="Kenya Kiambu", grinder="Timemore 64S"))
+    brewd.save_brew("2026-12-06T08:00:00+00:00", sim.run_session("v60")[1])
+    with db.tx() as con:                       # three typos nothing references
+        for n in ("Kenya Kiamu", "Kenya Kiambo", "Kenia Kiambu"):
+            db.resolve(con, "beans", n)
+        _age(con, "beans", 40)
+        _age(con, "gear", 40)
+        r = retention.sweep(con, 15)
+    assert r["would_remove"] == {"beans": 3} and r["applied"] is False
+    assert sorted(r["swept"]["beans"]) == ["Kenia Kiambu", "Kenya Kiambo", "Kenya Kiamu"]
+
+    with db.tx() as con:
+        assert retention.sweep(con, 15, apply=True)["removed"] == {"beans": 3}
+    lib = asyncio.run(brewd.list_library())
+    assert [b["name"] for b in lib["beans"]] == ["Kenya Kiambu"]     # the brewed one survives
+    assert [g["name"] for g in lib["gear"]] == ["Timemore 64S"]      # referenced, so kept
+    assert asyncio.run(brewd.get_brew(curve_points=0))["bean"] == "Kenya Kiambu"
+
+
+def test_sweep_respects_the_retention_window(brewd):
+    import db
+    import retention
+    with db.tx() as con:
+        db.resolve(con, "beans", "Fresh Typo")
+        db.resolve(con, "beans", "Old Typo")
+        _age(con, "beans", 40, "Old Typo")
+        _age(con, "beans", 14, "Fresh Typo")           # one day inside the window
+        assert retention.sweep(con, 15)["swept"] == {"beans": ["Old Typo"]}
+        assert retention.sweep(con, 90)["total"] == 0  # nothing is old enough for 90 days
+
+
+def test_sweep_never_touches_details_someone_typed(brewd):
+    import db
+    import retention
+    asyncio.run(brewd.save_library_item("water", "Measured Water",
+                                        {"gh_ppm": 50, "kh_ppm": 20, "notes": "from a test kit"}))
+    asyncio.run(brewd.save_library_item("bean", "Bare Bean"))
+    asyncio.run(brewd.save_recipe("unused", "pourover", dose_g=15))
+    with db.tx() as con:
+        for t in ("beans", "waters", "recipes"):
+            _age(con, t, 40)
+        r = retention.sweep(con, 15, apply=True)
+    assert r["removed"] == {"beans": 1}                            # only the bare one
+    assert [w["name"] for w in asyncio.run(brewd.list_library())["waters"]] == ["Measured Water"]
+    assert r["needs_a_decision"]["waters"][0]["detail"]["notes"] == "from a test kit"
+    assert r["needs_a_decision"]["recipes"][0]["slug"] == "unused"  # recipes are never swept
+    assert asyncio.run(brewd.list_recipes())[0]["slug"] == "unused"
+    assert "delete_recipe" in r["note"]
+
+
+def test_sweep_keeps_gear_a_recipe_points_at(brewd):
+    import db
+    import retention
+    asyncio.run(brewd.save_recipe("v60", "pourover", brewer="Hario V60", grinder="Timemore 64S"))
+    with db.tx() as con:
+        db.resolve(con, "gear", "Stray Dripper", kind="brewer")
+        _age(con, "gear", 40)
+        r = retention.sweep(con, 15, apply=True)
+    assert r["swept"] == {"gear": ["Stray Dripper"]}
+    assert sorted(g["name"] for g in asyncio.run(brewd.list_library())["gear"]) == \
+        ["Hario V60", "Timemore 64S"]
+
+
+def test_sweep_clears_an_expired_arm_and_leaves_a_live_one(brewd):
+    import db
+    import retention
+    asyncio.run(brewd.arm_brew(bean="Kenya", expires_min=20))
+    with db.tx() as con:
+        assert retention.sweep(con, 15)["would_remove"].get("expired_armed") is None
+        con.execute("UPDATE armed SET expires_at = '2020-01-01T00:00:00+00:00'")
+        assert retention.sweep(con, 15, apply=True)["removed"]["expired_armed"] == 1
+        assert con.execute("SELECT count(*) c FROM armed").fetchone()["c"] == 0
+
+
+def test_sweep_collects_samples_whose_brew_vanished(brewd):
+    """Cascade needs foreign_keys = ON; this is the net under a row that got through without it."""
+    import db
+    import retention
+    import sim
+    bid = brewd.save_brew("2026-12-06T08:00:00+00:00", sim.run_session("espresso")[1])
+    con = db.connect()                              # no PRAGMA foreign_keys -> no cascade
+    con.execute("DELETE FROM brews WHERE id = ?", (bid,))
+    con.commit(); con.close()
+    with db.tx() as con:
+        assert con.execute("SELECT count(*) c FROM samples").fetchone()["c"] > 100
+        r = retention.sweep(con, 15, apply=True)
+        assert r["removed"]["orphan_samples"] > 100 and r["removed"]["orphan_phases"] == 2
+        assert con.execute("SELECT count(*) c FROM samples").fetchone()["c"] == 0
+
+
+def test_undated_rows_are_left_alone(brewd):
+    """A NULL created_at means an unknown age; the migration dates everything, so guessing here
+    would only ever delete something for the wrong reason."""
+    import db
+    import retention
+    with db.tx() as con:
+        db.resolve(con, "beans", "Undated")
+        con.execute("UPDATE beans SET created_at = NULL")
+        assert retention.sweep(con, 15, apply=True)["total"] == 0
+        assert con.execute("SELECT count(*) c FROM beans").fetchone()["c"] == 1
+
+
+def test_cleanup_storage_tool_previews_before_deleting(brewd):
+    import db
+    with db.tx() as con:
+        db.resolve(con, "beans", "Typo")
+        _age(con, "beans", 40)
+    preview = asyncio.run(brewd.cleanup_storage())
+    assert preview["applied"] is False and preview["would_remove"] == {"beans": 1}
+    assert asyncio.run(brewd.list_library())["beans"]           # still there after a preview
+    assert asyncio.run(brewd.cleanup_storage(apply=True))["removed"] == {"beans": 1}
+    assert asyncio.run(brewd.list_library())["beans"] == []
+    assert "error" in asyncio.run(brewd.cleanup_storage(days=0))
+
+
+def test_recipes_keep_their_age_when_edited(brewd):
+    """Otherwise a recipe tweaked every fortnight would never be old enough to report."""
+    import db
+    asyncio.run(brewd.save_recipe("v60", "pourover", dose_g=15))
+    first = db.connect().execute("SELECT created_at FROM recipes").fetchone()["created_at"]
+    asyncio.run(brewd.save_recipe("v60", "pourover", dose_g=16))
+    r = db.connect().execute("SELECT dose_g, created_at FROM recipes").fetchone()
+    assert r["dose_g"] == 16 and r["created_at"] == first
+
+
+def test_migration_dates_existing_rows_rather_than_back_dating_them(tmp_path, monkeypatch):
+    """The risk on upgrade: a library built up over months looks ancient and gets swept on the
+    first run. Pre-existing rows must get a full retention window instead."""
+    import db
+    import retention
+    monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "old.db"))
+    con = db.connect()
+    con.executescript(db.SCHEMA.replace(", created_at TEXT", "").replace(",\n  created_at TEXT", ""))
+    con.execute("INSERT INTO beans (name) VALUES ('Bean From Before')")
+    con.commit(); con.close()
+    assert "created_at" not in {r["name"] for r in db.connect().execute("PRAGMA table_info(beans)")}
+
+    db.init()
+    with db.tx() as c:
+        assert retention.sweep(c, 15)["total"] == 0            # not swept on the first run
+        assert c.execute("SELECT created_at FROM beans").fetchone()["created_at"] is not None

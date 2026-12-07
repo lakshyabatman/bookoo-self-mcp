@@ -25,11 +25,16 @@ import db
 import dialin
 import extraction as ex
 import phases as ph
+import retention
 from scale import Scale
 
 log = logging.getLogger("brewd")
 TOKEN = os.environ.get("BREWD_TOKEN", "")
 METHODS = ("espresso", "pourover", "switch", "aeropress", "immersion")
+# 0 disables the nightly sweep. See retention.py for what it does and does not touch.
+RETAIN_DAYS = int(os.environ.get("BREWD_RETENTION_DAYS", retention.RETAIN_DAYS))
+SWEEP_EVERY_S = 24 * 3600
+SWEEP_DELAY_S = 60          # let startup settle before the first sweep
 CONTEXT_KEYS = ("bean", "water", "grinder", "brewer", "grind_setting", "dose_g", "water_temp_c", "notes")
 
 
@@ -341,15 +346,17 @@ async def save_recipe(slug: str, method: str, name: str | None = None, dose_g: f
         return {"error": f"method must be one of {METHODS}"}
     with db.tx() as con:
         con.execute(
+            # created_at is deliberately absent from the UPDATE: editing a recipe must not reset
+            # its age, or a recipe touched every fortnight would never be old enough to report.
             "INSERT INTO recipes (slug, name, method, brewer_id, grinder_id, water_id, dose_g, water_g, "
-            "temp_c, grind_setting, steps, notes) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
+            "temp_c, grind_setting, steps, notes, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(slug) DO UPDATE SET name=excluded.name, method=excluded.method, "
             "brewer_id=excluded.brewer_id, grinder_id=excluded.grinder_id, water_id=excluded.water_id, "
             "dose_g=excluded.dose_g, water_g=excluded.water_g, temp_c=excluded.temp_c, "
             "grind_setting=excluded.grind_setting, steps=excluded.steps, notes=excluded.notes",
             (slug, name or slug, method, db.resolve(con, "gear", brewer, kind="brewer"),
              db.resolve(con, "gear", grinder, kind="grinder"), db.resolve(con, "waters", water),
-             dose_g, water_g, temp_c, grind_setting, json.dumps(steps or []), notes))
+             dose_g, water_g, temp_c, grind_setting, json.dumps(steps or []), notes, db.stamp()))
     return next(r for r in await list_recipes() if r["slug"] == slug)
 
 
@@ -680,6 +687,44 @@ async def delete_library_item(kind: str, name: str, force: bool = False) -> dict
     return {"deleted": True, "kind": kind, "name": r["name"], "references_cleared": refs}
 
 
+@mcp.tool()
+async def cleanup_storage(days: int = RETAIN_DAYS, apply: bool = False) -> dict:
+    """Remove stored rows that belong to no brew. Defaults to a PREVIEW — call it with
+    apply=True to actually delete, and show the user the preview first.
+
+    Naming an unknown bean/water/gear in any tool creates it, so the library collects typos and
+    coffees that never got brewed. This sweeps library rows that are older than `days`, hold
+    nothing but a name, and are referenced by no brew or recipe — plus an expired armed slot and
+    any sample/phase whose brew is gone. It runs on its own once a day; this tool is for running
+    it now or seeing what it would take.
+
+    Recipes, and library rows with details somebody typed (a roaster, water chemistry, notes),
+    are NEVER swept — they come back under `needs_a_decision` for the user to confirm, then go
+    via delete_recipe / delete_library_item. No brew is ever touched."""
+    if days < 1:
+        return {"error": "days must be at least 1 (pass BREWD_RETENTION_DAYS=0 in the service "
+                         "environment to turn the automatic sweep off instead)"}
+    with db.tx() as con:
+        return retention.sweep(con, days, apply=apply)
+
+
+async def sweep_loop(days: int) -> None:
+    """The cron. brewd is already a long-running process, so this is a task rather than a crontab
+    entry — one service to install, and nothing to go stale if the code moves."""
+    await asyncio.sleep(SWEEP_DELAY_S)
+    while True:
+        try:
+            with db.tx() as con:
+                r = retention.sweep(con, days, apply=True)
+            if r["total"]:
+                log.info("retention sweep removed %s: %s", r["total"], r["swept"])
+            if d := r.get("needs_a_decision"):
+                log.info("retention: %s left for the user to decide on", {k: len(v) for k, v in d.items()})
+        except Exception:  # noqa: BLE001
+            log.exception("retention sweep failed")      # never take the server down with it
+        await asyncio.sleep(SWEEP_EVERY_S)
+
+
 @mcp.custom_route("/health", methods=["GET"])
 async def health(_: Request) -> JSONResponse:
     return JSONResponse({"ok": True, "scale_connected": scale.connected})
@@ -713,7 +758,11 @@ async def main(host: str, port: int, with_scale: bool) -> None:
     app = BearerAuth(mcp.streamable_http_app(host=host, transport_security=security))
     server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="info"))
     tasks = [server.serve()] + ([scale.run()] if with_scale else [])
-    log.info("brewd listening on %s:%s (scale %s)", host, port, "on" if with_scale else "off")
+    if RETAIN_DAYS > 0:
+        tasks.append(sweep_loop(RETAIN_DAYS))
+    log.info("brewd listening on %s:%s (scale %s, retention %s)", host, port,
+             "on" if with_scale else "off",
+             f"{RETAIN_DAYS}d" if RETAIN_DAYS > 0 else "off")
     await asyncio.gather(*tasks)
 
 
@@ -723,10 +772,17 @@ if __name__ == "__main__":
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--no-scale", action="store_true", help="run without Bluetooth (testing)")
     ap.add_argument("--reprocess", action="store_true", help="re-run phase detection on all brews")
+    ap.add_argument("--cleanup", action="store_true",
+                    help="preview the retention sweep (rows belonging to no brew) and exit")
+    ap.add_argument("--apply", action="store_true", help="with --cleanup: actually delete")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     if a.reprocess:
         db.init(); print(f"reprocessed {reprocess()} brews")
+    elif a.cleanup:
+        db.init()
+        with db.tx() as con:
+            print(json.dumps(retention.sweep(con, max(1, RETAIN_DAYS), apply=a.apply), indent=2))
     else:
         if not TOKEN:
             raise SystemExit("set BREWD_TOKEN first (e.g. export BREWD_TOKEN=$(openssl rand -hex 24))")

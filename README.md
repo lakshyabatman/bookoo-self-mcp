@@ -130,6 +130,36 @@ signals disagree, with the losing one shown; and `to_sharpen_this` says what to 
 Grind advice is expressed on your own dial, in the step size you actually use — with the caveat
 that it assumes a lower number is finer.
 
+## Housekeeping
+
+Naming an unknown bean, water or piece of gear in *any* tool creates it — that's what makes
+*"arm the V60 with the Kenya Kiambu"* work with no setup step, and it also means every typo and
+every coffee you never got round to brewing becomes a permanent row. Those rows pile up in
+`list_library`, which is exactly the context Claude reads before answering a question.
+
+So brewd sweeps itself once a day (`BREWD_RETENTION_DAYS`, default 15, `0` to disable). After
+the window it removes:
+
+- **bare orphan library rows** — a name and nothing else, referenced by no brew and no recipe
+- **an expired `armed` slot** — normally cleared when a brew lands; if no brew ever lands it
+  would sit there indefinitely. Swept on its own `expires_at`, since that TTL is yours
+- **samples or phases whose brew is gone** — they cascade on delete so there should never be
+  any; this is the net underneath a row that got through on a connection without
+  `foreign_keys = ON`, and the one case with no waiting period
+
+It never sweeps **recipes**, or **library rows carrying detail you typed** (a roaster, a water's
+mineral content, notes). A water profile you actually measured is not clutter, and deleting it
+on a timer would be a data loss you never asked for — those come back under
+`needs_a_decision` so Claude can offer to remove them, and nothing happens until you say yes.
+**No brew is ever touched**: everything swept is either unreferenced or already unreachable.
+
+> *"Anything worth tidying up?"* → preview · *"Yes, clear those out"* → applied
+
+`cleanup_storage` defaults to a preview, so Claude shows you the list before anything goes.
+On upgrade, rows that predate the new `created_at` column are dated to the day of the upgrade,
+not back-dated — a library built up over months gets a full window rather than being swept on
+the first run.
+
 ## What's on the scale (detection assumes this)
 
 | Method | On the scale | Notes |
@@ -152,7 +182,7 @@ Brews: `list_brews` · `get_brew` · `annotate_brew` · `clean_brew` · `delete_
 `suggest_dial_in`
 
 Library: `save_recipe` · `list_recipes` · `delete_recipe` · `save_library_item` (bean/water/gear) ·
-`list_library` · `delete_library_item`
+`list_library` · `delete_library_item` · `cleanup_storage`
 
 The deletes keep your history: removing a recipe or a bean unlinks it from the brews that used it
 rather than taking them with it, and refuses until `force=True` so Claude can tell you what it's
@@ -165,11 +195,15 @@ sudo systemctl restart brewd       # after editing code/env
 journalctl -u brewd -n 100         # logs
 ~/brewd/.venv/bin/python ~/brewd/brewd.py --reprocess   # re-run phase detection after improving phases.py
                                                        # (needed after an update that bumps DETECTOR_VERSION)
+~/brewd/.venv/bin/python ~/brewd/brewd.py --cleanup    # preview the retention sweep
+~/brewd/.venv/bin/python ~/brewd/brewd.py --cleanup --apply
 sqlite3 ~/brewd/brews.db 'select id, started_at, method, metrics from brews order by id desc limit 5'
 ```
 New columns are added by `db.init()` on startup, so an update needs no manual migration — but
 run `--reprocess` after one that bumps `DETECTOR_VERSION`, or old brews keep their old metrics.
 Extraction yield is derived on read, so a changed LRR assumption needs no reprocess at all.
+The daily retention sweep runs inside the service (one process, nothing to install in crontab);
+only the nightly DB backup uses cron.
 
 Backups: `~/brewd/backups/` (nightly, 14 days). The token lives in `~/brewd/brewd.env`.
 Rotate it by editing the file, restarting, and updating the header in Claude.
