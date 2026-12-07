@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS brews (
   grind_setting TEXT, dose_g REAL, water_temp_c REAL,
   duration_s REAL, final_weight_g REAL,
   params TEXT, metrics TEXT, adherence TEXT,             -- JSON
-  rating INT, tds REAL, tasting_notes TEXT,
+  rating INT, tds REAL, beverage_g REAL, tasting_notes TEXT,
   detector_version INT);
 
 CREATE TABLE IF NOT EXISTS samples (
@@ -55,6 +55,13 @@ CREATE TABLE IF NOT EXISTS phases (
 
 CREATE INDEX IF NOT EXISTS brews_started ON brews (started_at);
 """
+
+# Columns added after the first release. SQLite has no "ADD COLUMN IF NOT EXISTS", and the
+# schema above only runs for a database that doesn't exist yet, so new columns have to be
+# applied here or every Pi already running brewd would 500 on the new fields.
+MIGRATIONS = {
+    "brews": {"beverage_g": "REAL"},     # beverage weighed in the cup, for exact extraction yield
+}
 
 
 def connect() -> sqlite3.Connection:
@@ -77,6 +84,12 @@ def tx():
 def init() -> None:
     con = connect()
     con.executescript(SCHEMA)
+    for table, cols in MIGRATIONS.items():
+        have = {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
+        for name, decl in cols.items():
+            if name not in have:
+                con.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+    con.commit()
     con.close()
 
 

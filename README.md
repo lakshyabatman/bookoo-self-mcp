@@ -65,6 +65,7 @@ Then try: *"what's my scale reading?"*
 - *"Arm it and start the timer"* → resets, tares and starts the scale for you.
 - *"How did that brew go vs the recipe?"* · *"Last shot was 18 g in, sour, 3/5"*
 - *"Compare my last 5 Switch brews"* · *"Best-rated washed coffees this month and their grind"*
+- *"TDS was 1.38"* → extraction yield, with a verdict · *"What should I change next?"*
 
 - *"Quieten the scale"* · *"Stop the scale sleeping while I prep"* (raises auto-off to 30 min)
 - *"I knocked the scale at 2:30 — clean that up"* · *"Delete that brew, it was a mistrigger"*
@@ -81,6 +82,54 @@ Arming also pushes the dose to the scale, so if you've put it in **ratio mode** 
 ratio without you keying the dose in. The scale's mode itself (weight / flow / ratio) can only be
 changed with the button on the scale — there's no Bluetooth command for it.
 
+## Extraction yield
+
+Give Claude a refractometer reading and the log stops guessing:
+
+> *"That V60 read 1.38 TDS"* → `20.2% EY — in the 18-22% sweet spot. At 1.38% TDS it's on target
+> for strength.`
+
+    EY% = (beverage mass x TDS%) / dose
+
+The awkward part is the beverage mass, and brewd is explicit about it rather than hiding an
+assumption in a number:
+
+| What's on the scale | Beverage mass |
+|---|---|
+| Espresso (cup on the scale) | the recorded yield — measured, no assumption |
+| V60 / Switch / AeroPress (brewer on the scale) | water poured **minus** `dose x LRR`, the water the wet bed keeps (2.0 g/g for a cone, 2.1 immersion, 1.7 pressed) |
+
+So a pour-over EY is an estimate, and it says so in `beverage_basis`. Weigh the cup and tell
+Claude (*"the cup came to 228 g"*) and the estimate is replaced by the measurement. An espresso
+TDS entered as `1.4` instead of `14` gets flagged rather than silently producing a 3% EY.
+
+Extraction appears on every brew in `get_brew` / `list_brews`, and `brew_stats` adds an
+`extraction` block (average EY, which side of the window you sit on, the most textbook shot).
+
+## Dial-in advisor
+
+> *"What should I change on the Kenya?"*
+
+`suggest_dial_in` reads back what's logged for one bean/recipe and ranks what to change, using
+the strongest signal available:
+
+1. **measured EY** — under 18% says finer, over 22% says coarser. Needs `tds`.
+2. **tasting notes** — sour/thin/lemony vs bitter/drying/astringent, when there's no refractometer.
+3. **ratings against grind** — move back toward whatever you actually scored highest.
+4. **shot time** — a 19 s espresso is a grind problem whatever it tastes like. Espresso only:
+   for a brewer on the scale nothing moves during drawdown, so the recorded drawdown is mostly
+   how long until you pressed stop, not how fast the bed ran.
+
+Grind and ratio are kept strictly apart: **grind and time move extraction, ratio moves strength.**
+A weak-but-correctly-extracted cup gets a ratio suggestion and an explicit *leave the grind alone*.
+
+It is honest about its own limits. Every suggestion carries the brew ids it came from and a
+confidence; `varied` lists what else changed across those brews and `caveat` appears when more
+than one thing moved, because then it isn't a controlled comparison; `conflict` appears when the
+signals disagree, with the losing one shown; and `to_sharpen_this` says what to start recording.
+Grind advice is expressed on your own dial, in the step size you actually use — with the caveat
+that it assumes a lower number is finer.
+
 ## What's on the scale (detection assumes this)
 
 | Method | On the scale | Notes |
@@ -89,12 +138,25 @@ changed with the button on the scale — there's no Bluetooth command for it.
 | Pour-over / Switch | brewer + server, tared | drawdown end = when you stop the timer |
 | AeroPress | AeroPress on server, tared | press shows as extra grams (force) |
 
+Espresso also gets `flow_cv` and `decline_pct`: how much the flow wandered once the ramp was
+over, measured on the weight derivative rather than the scale's own (firmware-smoothed) flow
+field, with the dead tail after the pump stops trimmed off. A shot can hit 36 s and 38 g and
+still have channelled — that's what shows it. Over `flow_cv` 0.25 the brew is marked
+`flow_unstable`, so Claude can raise distribution or puck prep rather than just the grind.
+
 ## Tools exposed
 
-`scale_status` · `arm_brew` · `disarm` · `scale_command` · `scale_setting` · `clean_brew` ·
-`delete_brew` · `save_recipe` ·
-`list_recipes` · `save_library_item` (bean/water/gear) · `list_library` · `list_brews` ·
-`get_brew` · `annotate_brew` · `brew_stats`
+Scale: `scale_status` · `arm_brew` · `disarm` · `scale_command` · `scale_setting`
+
+Brews: `list_brews` · `get_brew` · `annotate_brew` · `clean_brew` · `delete_brew` · `brew_stats` ·
+`suggest_dial_in`
+
+Library: `save_recipe` · `list_recipes` · `delete_recipe` · `save_library_item` (bean/water/gear) ·
+`list_library` · `delete_library_item`
+
+The deletes keep your history: removing a recipe or a bean unlinks it from the brews that used it
+rather than taking them with it, and refuses until `force=True` so Claude can tell you what it's
+about to touch first. `delete_brew` is the one exception — that really does remove the samples.
 
 ## Ops
 
@@ -102,7 +164,12 @@ changed with the button on the scale — there's no Bluetooth command for it.
 sudo systemctl restart brewd       # after editing code/env
 journalctl -u brewd -n 100         # logs
 ~/brewd/.venv/bin/python ~/brewd/brewd.py --reprocess   # re-run phase detection after improving phases.py
+                                                       # (needed after an update that bumps DETECTOR_VERSION)
 sqlite3 ~/brewd/brews.db 'select id, started_at, method, metrics from brews order by id desc limit 5'
 ```
+New columns are added by `db.init()` on startup, so an update needs no manual migration — but
+run `--reprocess` after one that bumps `DETECTOR_VERSION`, or old brews keep their old metrics.
+Extraction yield is derived on read, so a changed LRR assumption needs no reprocess at all.
+
 Backups: `~/brewd/backups/` (nightly, 14 days). The token lives in `~/brewd/brewd.env`.
 Rotate it by editing the file, restarting, and updating the header in Claude.

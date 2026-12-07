@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import statistics
 
-DETECTOR_VERSION = 2
+DETECTOR_VERSION = 3
 POUR_RATE = 1.0        # g/s above this = pouring
 MIN_POUR_S = 0.8
 MERGE_GAP_S = 1.5
@@ -23,6 +23,15 @@ SPIKE_WINDOW_S = 1.5   # half-width of the rolling median window
 SPIKE_MAD = 4.0        # flag |w - median| > this many MADs ...
 SPIKE_MIN_G = 3.0      # ... and at least this many grams, so scale noise never qualifies
 SPIKE_MAX_S = 2.0      # longer excursions are real brewing (e.g. an AeroPress press), not a knock
+
+# Espresso flow stability. A puck that channels gives up its water unevenly, so the derived
+# rate wanders even when the shot time and yield look fine. Measured on the derivative rather
+# than the scale's own flow field, which is smoothed by the firmware.
+RAMP_S = 3.0           # ignore the ramp right after first drip; it is always steep
+FLOW_WINDOW_S = 1.0    # wider than the pour detector's 0.5 s: scale noise differentiates into
+                       # fake wander, and real channelling develops over seconds anyway
+CHANNEL_CV = 0.25      # above this the flow is wandering enough to be worth mentioning
+TAIL_DEAD_G = 0.2      # weight within this of final => the shot is over, stop measuring flow
 
 
 Sample = list  # [t_s, weight_g, flow_gps]
@@ -141,25 +150,75 @@ def suspects(s: list[Sample]) -> list[dict]:
     return out
 
 
-def classify(s: list[Sample]) -> str:
+def _shape(s: list[Sample]) -> tuple[list[tuple[int, int]], tuple | None]:
+    """Rising segments and the press, if any. The expensive half of this module, and both
+    classify() and analyze() need it, so it is computed once and handed to both."""
+    segs = _segments(s)
+    return segs, _press(s, segs)
+
+
+def classify(s: list[Sample], shape: tuple | None = None) -> str:
     if not s:
         return "pourover"
-    if _press(s, _segments(s)):
+    _, press = shape if shape is not None else _shape(s)
+    if press:
         return "aeropress"
     if max(w for _, w, _ in s) < 100 and s[-1][0] < 90:
         return "espresso"
     return "pourover"
 
 
-def analyze(s: list[Sample], method: str) -> tuple[list[dict], dict]:
+def derive(s: list[Sample], method: str | None = None) -> tuple[str, list[dict], dict]:
+    """One pass over a curve: (method, phases, metrics). Pass method=None to auto-detect —
+    the segment/press analysis is shared with the classifier instead of being redone."""
+    shape = _shape(s) if s else ([], None)
+    m = method or classify(s, shape)
+    phases, metrics = analyze(s, m, shape)
+    return m, phases, metrics
+
+
+def analyze(s: list[Sample], method: str, shape: tuple | None = None) -> tuple[list[dict], dict]:
     """Returns (phases, metrics) for a brew."""
-    phases, metrics = _analyze(s, method)
+    phases, metrics = _analyze(s, method, shape)
     for i, p in enumerate(phases):
         p["seq"] = i
     return phases, metrics
 
 
-def _analyze(s: list[Sample], method: str) -> tuple[list[dict], dict]:
+def _espresso_flow(s: list[Sample], drip: int, end: int) -> dict:
+    """Flow stability over the extraction, from the weight derivative.
+
+    A shot can hit 36 s and 38 g and still have channelled; what gives it away is the rate
+    wandering. `flow_cv` is the coefficient of variation once the ramp is over, and
+    `decline_pct` is how far the flow fell from its peak by the end — a puck that collapses
+    or a channel that opens both show up there.
+    """
+    if drip is None or end - drip < 10:
+        return {}
+    # Stop where the weight stops rising. The recorder keeps sampling for a couple of seconds
+    # after the pump does (to catch drips), and that dead tail is not wandering flow.
+    final = max(w for _, w, _ in s)
+    stop = max((i for i in range(drip, end + 1) if s[i][1] < final - TAIL_DEAD_G), default=drip)
+    if stop - drip < 10:
+        return {}
+    r = _rate(s, window=FLOW_WINDOW_S)
+    t0 = s[drip][0] + RAMP_S
+    stable = [v for (t, _, _), v in zip(s[drip:stop + 1], r[drip:stop + 1]) if t >= t0 and v > 0]
+    if len(stable) < 8:
+        return {}
+    mean = statistics.mean(stable)
+    if mean <= 0:
+        return {}
+    cv = statistics.pstdev(stable) / mean
+    tail = stable[-max(3, len(stable) // 4):]
+    out = {"flow_cv": round(cv, 3),
+           "decline_pct": round((1 - statistics.mean(tail) / max(stable)) * 100, 1)}
+    if cv > CHANNEL_CV:
+        out["flow_unstable"] = True        # uneven extraction: suspect channelling or distribution
+    return out
+
+
+def _analyze(s: list[Sample], method: str, shape: tuple | None = None) -> tuple[list[dict], dict]:
     if len(s) < 5:
         return [], {}
     end = len(s) - 1
@@ -179,10 +238,11 @@ def _analyze(s: list[Sample], method: str) -> tuple[list[dict], dict]:
             "ttfd_s": round(s[drip][0], 1) if drip is not None else None,
             "avg_flow_gps": round(statistics.mean(flows), 2) if flows else 0,
             "peak_flow_gps": round(max(flows), 2) if flows else 0,
+            **_espresso_flow(s, drip, end),
         }
 
-    segs = _segments(s)
-    press = _press(s, segs) if method == "aeropress" else None
+    segs, found_press = shape if shape is not None else _shape(s)
+    press = found_press if method == "aeropress" else None
     pour_segs = segs[:-1] if press else segs
     phases: list[dict] = []
     for n, (a, b) in enumerate(pour_segs):
