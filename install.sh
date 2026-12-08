@@ -26,6 +26,9 @@ BREWD_DB=$DIR/brews.db
 BREWD_PUBLIC_HOST=
 # optional: pin your scale if there are several, e.g. AA:BB:CC:DD:EE:FF
 BREWD_SCALE_ADDRESS=
+# housekeeping: days before an unreferenced library row (a typo, a coffee never brewed) is
+# swept. Never touches brews, recipes, or anything with details you typed. 0 turns it off.
+BREWD_RETENTION_DAYS=15
 EOF
   chmod 600 "$ENV_FILE"
 fi

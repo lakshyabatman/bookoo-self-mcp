@@ -9,6 +9,9 @@ spool/
 # local agent context (host names, scale address, personal gear)
 .claude/
 
+# patches exported for download when a push is blocked (the commits are the source of truth)
+*.patch
+
 # python
 .venv/
 __pycache__/

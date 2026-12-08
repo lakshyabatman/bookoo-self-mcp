@@ -139,3 +139,419 @@ def test_aeropress_press_detected(brewd):
     assert m["press_start_s"] == pytest.approx(90, abs=1)
     assert m["press_s"] == pytest.approx(30, abs=2)
     assert m["press_peak_force_g"] > 50
+
+
+# ------------------------------------------------------------------ extraction yield
+
+def test_beverage_mass_depends_on_what_is_on_the_scale():
+    import extraction as ex
+    # espresso: the cup is on the scale, so the yield IS the drink
+    assert ex.beverage_mass("espresso", 38, 18)[0] == 38.0
+    # V60: the brewer is on the scale, so the bed keeps dose x LRR of the water
+    bev, basis = ex.beverage_mass("pourover", 250, 15)
+    assert bev == pytest.approx(220.0) and "retained" in basis
+    # a weighed cup always wins over the estimate
+    assert ex.beverage_mass("pourover", 250, 15, measured_g=228)[0] == 228.0
+    # nonsense in, honest None out
+    assert ex.beverage_mass("pourover", 20, 15)[0] is None
+    assert ex.beverage_mass("pourover", None, 15)[0] is None
+    assert ex.beverage_mass("pourover", 250, None)[0] is None
+
+
+def test_extraction_yield_and_verdicts():
+    import extraction as ex
+    e = ex.extraction("pourover", 15, 250, 1.38)
+    assert e["ey_pct"] == pytest.approx(20.24, abs=0.01) and e["ey_band"] == "in"
+    assert ex.extraction("espresso", 18, 38, 9.5)["ey_pct"] == pytest.approx(20.06, abs=0.01)
+    assert ex.extraction("pourover", 15, 250, 1.10)["ey_band"] == "under"
+    assert ex.extraction("pourover", 15, 250, 1.60)["ey_band"] == "over"
+    # strength and extraction are separate levers and must read as such
+    weak = ex.extraction("pourover", 15, 300, 1.00)
+    assert weak["tds_band"] == "under" and "ratio, not the grind" in weak["verdict"]
+    # no TDS or no dose => nothing claimed
+    assert ex.extraction("pourover", 15, 250, None) is None
+    assert ex.extraction("pourover", None, 250, 1.38) is None
+
+
+def test_espresso_tds_in_the_wrong_unit_is_called_out():
+    import extraction as ex
+    assert "check the units" in ex.extraction("espresso", 18, 38, 1.4)["tds_warning"]
+    assert "tds_warning" not in ex.extraction("espresso", 18, 38, 9.5)
+
+
+def test_tds_flows_through_to_the_brew(brewd):
+    import sim
+    bid = brewd.save_brew("2026-12-03T08:00:00+00:00", sim.run_session("espresso")[1])
+    assert "extraction" not in asyncio.run(brewd.get_brew(bid, curve_points=0))
+    asyncio.run(brewd.annotate_brew(bid, dose_g=18, tds=9.4))
+    e = asyncio.run(brewd.get_brew(bid, curve_points=0))["extraction"]
+    assert e["ey_pct"] == pytest.approx(19.8, abs=0.3) and e["ey_band"] == "in"
+    assert e["beverage_basis"] == "espresso yield, weighed in the cup"
+    assert asyncio.run(brewd.list_brews())[0]["extraction"]["ey_pct"] == e["ey_pct"]
+    st = asyncio.run(brewd.brew_stats())["extraction"]
+    assert st["measured_brews"] == 1 and st["ey_bands"] == {"in": 1}
+
+
+def test_weighed_beverage_replaces_the_retention_estimate(brewd):
+    import sim
+    asyncio.run(brewd.arm_brew(method="pourover", dose_g=15))
+    bid = brewd.save_brew("2026-12-03T09:00:00+00:00", sim.run_session("v60")[1])
+    asyncio.run(brewd.annotate_brew(bid, tds=1.38))
+    est = asyncio.run(brewd.get_brew(bid, curve_points=0))["extraction"]
+    assert "estimated" in est["beverage_basis"]
+    asyncio.run(brewd.annotate_brew(bid, beverage_g=228))
+    exact = asyncio.run(brewd.get_brew(bid, curve_points=0))["extraction"]
+    assert exact["beverage_g"] == 228 and exact["beverage_basis"] == "weighed in the cup"
+    assert exact["ey_pct"] > est["ey_pct"]          # less water left behind than assumed
+
+
+# ------------------------------------------------------------------ dial-in advisor
+
+def _brew(i, **kw):
+    d = {"id": i, "started_local": "x", "method": "pourover", "dose_g": 15}
+    d.update(kw)
+    return d
+
+
+def test_dial_in_prefers_measured_ey_over_taste():
+    import dialin
+    # notes say bitter, but the refractometer says under-extracted — EY wins
+    rows = [_brew(i, grind_setting="7.2", tasting_notes="bitter and harsh",
+                  extraction={"ey_pct": 16.5, "ey_band": "under", "tds_pct": 1.3, "tds_band": "in"})
+            for i in (3, 2)]
+    out = dialin.suggest(rows, "pourover")
+    g = next(s for s in out["suggestions"] if s["change"] == "grind")
+    assert g["direction"] == "finer" and g["confidence"] == "high"
+    assert g["from"] == "7.2" and g["try"] == "7"
+    assert "EY 16.5%" in out["basis"][0]
+
+
+def test_dial_in_falls_back_to_tasting_notes():
+    import dialin
+    out = dialin.suggest([_brew(3, grind_setting="7.2", tasting_notes="sour, thin, lemony"),
+                          _brew(2, grind_setting="7.2", tasting_notes="sharp and watery")], "pourover")
+    g = next(s for s in out["suggestions"] if s["change"] == "grind")
+    assert g["direction"] == "finer" and g["confidence"] == "medium"
+    assert "no TDS logged" in g["why"]
+    assert any("refractometer" in m for m in out["to_sharpen_this"])
+
+
+def test_dial_in_says_nothing_when_ey_is_on_target():
+    import dialin
+    rows = [_brew(i, grind_setting="7.2",
+                  extraction={"ey_pct": 20.1, "ey_band": "in", "tds_pct": 1.3, "tds_band": "in"})
+            for i in (3, 2)]
+    assert dialin.suggest(rows, "pourover")["suggestions"][0]["change"] == "nothing"
+
+
+def test_strength_is_a_ratio_change_never_a_grind_change():
+    import dialin
+    rows = [_brew(i, grind_setting="7.2",
+                  extraction={"ey_pct": 20.0, "ey_band": "in", "tds_pct": 1.05, "tds_band": "under"})
+            for i in (3, 2)]
+    out = dialin.suggest(rows, "pourover")
+    ratio = next(s for s in out["suggestions"] if s["change"] == "ratio")
+    assert ratio["direction"] == "less water" and "not extraction" in ratio["why"]
+    assert not any(s["change"] == "grind" for s in out["suggestions"])
+
+
+def test_dial_in_uses_the_users_own_grind_step():
+    import dialin
+    rows = [_brew(3, grind_setting="7.5", extraction={"ey_pct": 16.0, "ey_band": "under",
+                                                      "tds_pct": 1.3, "tds_band": "in"}),
+            _brew(2, grind_setting="8.0")]
+    g = next(s for s in dialin.suggest(rows, "pourover")["suggestions"] if s["change"] == "grind")
+    assert g["step"] == 0.5 and g["try"] == "7"          # 0.5 is the move they actually make
+    assert dialin.taste_signal(None) == 0
+    assert dialin._num("18 clicks") == 18 and dialin._num("coarse") is None
+
+
+def test_dial_in_flags_an_uncontrolled_comparison():
+    import dialin
+    rows = [_brew(3, grind_setting="7.0", dose_g=15, water_temp_c=94,
+                  tasting_notes="sour", ratio="1:16.67"),
+            _brew(2, grind_setting="8.0", dose_g=18, water_temp_c=90,
+                  tasting_notes="sour", ratio="1:14.00")]
+    out = dialin.suggest(rows, "pourover")
+    assert set(out["varied"]) == {"grind", "dose_g", "temp_c", "ratio"}
+    assert "controlled comparison" in out["caveat"]
+
+
+def test_dial_in_resolves_conflicting_signals():
+    import dialin
+    # a 19 s shot is a high-confidence "finer"; the notes say bitter, i.e. "coarser"
+    rows = [_brew(i, method="espresso", grind_setting="3.0", tasting_notes="bitter, harsh",
+                  metrics={"shot_time_s": 19.0}) for i in (3, 2)]
+    out = dialin.suggest(rows, "espresso")
+    grinds = [s for s in out["suggestions"] if s["change"] == "grind"]
+    assert len(grinds) == 1 and grinds[0]["direction"] == "finer"
+    assert "signals disagree" in out["conflict"]
+
+
+def test_dial_in_on_an_empty_log():
+    import dialin
+    assert dialin.suggest([])["n_brews"] == 0
+
+
+def test_suggest_dial_in_end_to_end(brewd):
+    import sim
+    asyncio.run(brewd.arm_brew(method="pourover", bean="Kenya", grind_setting="7.2", dose_g=15))
+    bid = brewd.save_brew("2026-12-04T08:00:00+00:00", sim.run_session("v60")[1])
+    asyncio.run(brewd.annotate_brew(bid, tds=1.05, rating=2, tasting_notes="sour and thin"))
+    out = asyncio.run(brewd.suggest_dial_in(bean="Kenya"))
+    assert out["n_brews"] == 1 and out["filter"] == {"bean": "Kenya", "days": 90}
+    assert next(s for s in out["suggestions"] if s["change"] == "grind")["direction"] == "finer"
+    assert "error" in asyncio.run(brewd.suggest_dial_in(method="cold brew"))
+
+
+# ------------------------------------------------------------------ espresso flow stability
+
+def test_flow_stability_separates_a_clean_shot_from_a_channelling_one():
+    import math
+    import phases as ph
+    import sim
+    clean = ph.derive(sim.run_session("espresso")[1])[2]
+    assert clean["flow_cv"] < ph.CHANNEL_CV and "flow_unstable" not in clean
+
+    pts, w = [], 0.0
+    for i in range(380):                      # same yield and time, but the flow wanders
+        t = i / 10
+        if t < 7:
+            pts.append([t, 0.0, 0.0])
+        else:
+            rate = 1.3 + 1.1 * math.sin(t * 2.0)
+            w += rate * 0.1
+            pts.append([round(t, 1), round(w, 2), max(rate, 0.0)])
+    wobbly = ph.derive(pts)[2]
+    assert wobbly["flow_unstable"] and wobbly["flow_cv"] > 2 * clean["flow_cv"]
+    # a pour-over never gets espresso-only metrics
+    assert "flow_cv" not in ph.derive(sim.run_session("v60")[1])[2]
+
+
+def test_derive_matches_classify_plus_analyze():
+    import phases as ph
+    import sim
+    for kind in ("espresso", "v60", "aeropress"):
+        s = sim.run_session(kind)[1]
+        m, phs, mets = ph.derive(s)
+        assert m == ph.classify(s)
+        assert (phs, mets) == ph.analyze(s, m)
+
+
+# ------------------------------------------------------------------ deletes
+
+def test_delete_recipe_keeps_the_brews_that_used_it(brewd):
+    import sim
+    asyncio.run(brewd.save_recipe("v60", "pourover", dose_g=15, water_g=250))
+    asyncio.run(brewd.arm_brew(recipe="v60"))
+    bid = brewd.save_brew("2026-12-05T08:00:00+00:00", sim.run_session("v60")[1])
+
+    refused = asyncio.run(brewd.delete_recipe("v60"))
+    assert refused["brews_affected"] == 1 and "force=True" in refused["error"]
+    assert asyncio.run(brewd.delete_recipe("v60", force=True))["brews_unlinked"] == [bid]
+
+    b = asyncio.run(brewd.get_brew(bid, curve_points=0))
+    assert "recipe" not in b and "adherence" not in b and b["final_weight_g"] > 200
+    assert asyncio.run(brewd.list_recipes()) == []
+    assert "error" in asyncio.run(brewd.delete_recipe("v60"))
+
+
+def test_delete_library_item_clears_references(brewd):
+    import sim
+    asyncio.run(brewd.arm_brew(bean="Kenya Kiambu", grinder="Timemore 64S"))
+    bid = brewd.save_brew("2026-12-05T09:00:00+00:00", sim.run_session("v60")[1])
+    assert asyncio.run(brewd.get_brew(bid, curve_points=0))["bean"] == "Kenya Kiambu"
+
+    refused = asyncio.run(brewd.delete_library_item("bean", "kenya kiambu"))
+    assert refused["references"] == {"bean_id": {"brews": 1}}
+    assert asyncio.run(brewd.delete_library_item("bean", "kenya kiambu", force=True))["deleted"]
+
+    b = asyncio.run(brewd.get_brew(bid, curve_points=0))
+    assert "bean" not in b and b["grinder"] == "Timemore 64S"      # only the bean went
+    assert asyncio.run(brewd.list_library())["beans"] == []
+    assert "error" in asyncio.run(brewd.delete_library_item("roaster", "x"))
+    assert "error" in asyncio.run(brewd.delete_library_item("bean", "nope"))
+
+
+def test_migration_adds_beverage_g_to_an_existing_db(tmp_path, monkeypatch):
+    """A Pi already running brewd has a brews table without beverage_g; init() must add it."""
+    import db
+    monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "old.db"))
+    con = db.connect()
+    con.executescript(db.SCHEMA.replace(" beverage_g REAL,", ""))
+    con.commit(); con.close()
+    assert "beverage_g" not in {r["name"] for r in db.connect().execute("PRAGMA table_info(brews)")}
+    db.init()
+    assert "beverage_g" in {r["name"] for r in db.connect().execute("PRAGMA table_info(brews)")}
+    db.init()                                   # idempotent
+
+
+def test_a_normal_v60_is_not_told_to_change_anything(brewd):
+    """Regression: drawdown as recorded is mostly "when did you press stop", so a textbook cone
+    brew must not be read as a choked bed. A rule that fires on every V60 is worse than none."""
+    import sim
+    asyncio.run(brewd.arm_brew(method="pourover", bean="Kenya", grind_setting="7.2", dose_g=15))
+    bid = brewd.save_brew("2026-12-06T08:00:00+00:00", sim.run_session("v60")[1])
+    asyncio.run(brewd.annotate_brew(bid, tds=1.38, rating=4, tasting_notes="sweet, balanced"))
+    out = asyncio.run(brewd.suggest_dial_in(bean="Kenya"))
+    assert out["recent"][0]["drawdown_s"] > 60                  # a long tail, and that's fine
+    assert [s["change"] for s in out["suggestions"]] == ["nothing"]
+
+
+# ------------------------------------------------------------------ retention sweep
+
+def _age(con, table, days, name=None):
+    """Back-date rows so the sweep sees them as old."""
+    from datetime import datetime, timedelta, timezone
+    when = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+    if name:
+        con.execute(f"UPDATE {table} SET created_at = ? WHERE lower(name) = lower(?)", (when, name))
+    else:
+        con.execute(f"UPDATE {table} SET created_at = ?", (when,))
+
+
+def test_sweep_drops_typos_but_keeps_what_a_brew_uses(brewd):
+    import db
+    import retention
+    import sim
+    asyncio.run(brewd.arm_brew(bean="Kenya Kiambu", grinder="Timemore 64S"))
+    brewd.save_brew("2026-12-06T08:00:00+00:00", sim.run_session("v60")[1])
+    with db.tx() as con:                       # three typos nothing references
+        for n in ("Kenya Kiamu", "Kenya Kiambo", "Kenia Kiambu"):
+            db.resolve(con, "beans", n)
+        _age(con, "beans", 40)
+        _age(con, "gear", 40)
+        r = retention.sweep(con, 15)
+    assert r["would_remove"] == {"beans": 3} and r["applied"] is False
+    assert sorted(r["swept"]["beans"]) == ["Kenia Kiambu", "Kenya Kiambo", "Kenya Kiamu"]
+
+    with db.tx() as con:
+        assert retention.sweep(con, 15, apply=True)["removed"] == {"beans": 3}
+    lib = asyncio.run(brewd.list_library())
+    assert [b["name"] for b in lib["beans"]] == ["Kenya Kiambu"]     # the brewed one survives
+    assert [g["name"] for g in lib["gear"]] == ["Timemore 64S"]      # referenced, so kept
+    assert asyncio.run(brewd.get_brew(curve_points=0))["bean"] == "Kenya Kiambu"
+
+
+def test_sweep_respects_the_retention_window(brewd):
+    import db
+    import retention
+    with db.tx() as con:
+        db.resolve(con, "beans", "Fresh Typo")
+        db.resolve(con, "beans", "Old Typo")
+        _age(con, "beans", 40, "Old Typo")
+        _age(con, "beans", 14, "Fresh Typo")           # one day inside the window
+        assert retention.sweep(con, 15)["swept"] == {"beans": ["Old Typo"]}
+        assert retention.sweep(con, 90)["total"] == 0  # nothing is old enough for 90 days
+
+
+def test_sweep_never_touches_details_someone_typed(brewd):
+    import db
+    import retention
+    asyncio.run(brewd.save_library_item("water", "Measured Water",
+                                        {"gh_ppm": 50, "kh_ppm": 20, "notes": "from a test kit"}))
+    asyncio.run(brewd.save_library_item("bean", "Bare Bean"))
+    asyncio.run(brewd.save_recipe("unused", "pourover", dose_g=15))
+    with db.tx() as con:
+        for t in ("beans", "waters", "recipes"):
+            _age(con, t, 40)
+        r = retention.sweep(con, 15, apply=True)
+    assert r["removed"] == {"beans": 1}                            # only the bare one
+    assert [w["name"] for w in asyncio.run(brewd.list_library())["waters"]] == ["Measured Water"]
+    assert r["needs_a_decision"]["waters"][0]["detail"]["notes"] == "from a test kit"
+    assert r["needs_a_decision"]["recipes"][0]["slug"] == "unused"  # recipes are never swept
+    assert asyncio.run(brewd.list_recipes())[0]["slug"] == "unused"
+    assert "delete_recipe" in r["note"]
+
+
+def test_sweep_keeps_gear_a_recipe_points_at(brewd):
+    import db
+    import retention
+    asyncio.run(brewd.save_recipe("v60", "pourover", brewer="Hario V60", grinder="Timemore 64S"))
+    with db.tx() as con:
+        db.resolve(con, "gear", "Stray Dripper", kind="brewer")
+        _age(con, "gear", 40)
+        r = retention.sweep(con, 15, apply=True)
+    assert r["swept"] == {"gear": ["Stray Dripper"]}
+    assert sorted(g["name"] for g in asyncio.run(brewd.list_library())["gear"]) == \
+        ["Hario V60", "Timemore 64S"]
+
+
+def test_sweep_clears_an_expired_arm_and_leaves_a_live_one(brewd):
+    import db
+    import retention
+    asyncio.run(brewd.arm_brew(bean="Kenya", expires_min=20))
+    with db.tx() as con:
+        assert retention.sweep(con, 15)["would_remove"].get("expired_armed") is None
+        con.execute("UPDATE armed SET expires_at = '2020-01-01T00:00:00+00:00'")
+        assert retention.sweep(con, 15, apply=True)["removed"]["expired_armed"] == 1
+        assert con.execute("SELECT count(*) c FROM armed").fetchone()["c"] == 0
+
+
+def test_sweep_collects_samples_whose_brew_vanished(brewd):
+    """Cascade needs foreign_keys = ON; this is the net under a row that got through without it."""
+    import db
+    import retention
+    import sim
+    bid = brewd.save_brew("2026-12-06T08:00:00+00:00", sim.run_session("espresso")[1])
+    con = db.connect()                              # no PRAGMA foreign_keys -> no cascade
+    con.execute("DELETE FROM brews WHERE id = ?", (bid,))
+    con.commit(); con.close()
+    with db.tx() as con:
+        assert con.execute("SELECT count(*) c FROM samples").fetchone()["c"] > 100
+        r = retention.sweep(con, 15, apply=True)
+        assert r["removed"]["orphan_samples"] > 100 and r["removed"]["orphan_phases"] == 2
+        assert con.execute("SELECT count(*) c FROM samples").fetchone()["c"] == 0
+
+
+def test_undated_rows_are_left_alone(brewd):
+    """A NULL created_at means an unknown age; the migration dates everything, so guessing here
+    would only ever delete something for the wrong reason."""
+    import db
+    import retention
+    with db.tx() as con:
+        db.resolve(con, "beans", "Undated")
+        con.execute("UPDATE beans SET created_at = NULL")
+        assert retention.sweep(con, 15, apply=True)["total"] == 0
+        assert con.execute("SELECT count(*) c FROM beans").fetchone()["c"] == 1
+
+
+def test_cleanup_storage_tool_previews_before_deleting(brewd):
+    import db
+    with db.tx() as con:
+        db.resolve(con, "beans", "Typo")
+        _age(con, "beans", 40)
+    preview = asyncio.run(brewd.cleanup_storage())
+    assert preview["applied"] is False and preview["would_remove"] == {"beans": 1}
+    assert asyncio.run(brewd.list_library())["beans"]           # still there after a preview
+    assert asyncio.run(brewd.cleanup_storage(apply=True))["removed"] == {"beans": 1}
+    assert asyncio.run(brewd.list_library())["beans"] == []
+    assert "error" in asyncio.run(brewd.cleanup_storage(days=0))
+
+
+def test_recipes_keep_their_age_when_edited(brewd):
+    """Otherwise a recipe tweaked every fortnight would never be old enough to report."""
+    import db
+    asyncio.run(brewd.save_recipe("v60", "pourover", dose_g=15))
+    first = db.connect().execute("SELECT created_at FROM recipes").fetchone()["created_at"]
+    asyncio.run(brewd.save_recipe("v60", "pourover", dose_g=16))
+    r = db.connect().execute("SELECT dose_g, created_at FROM recipes").fetchone()
+    assert r["dose_g"] == 16 and r["created_at"] == first
+
+
+def test_migration_dates_existing_rows_rather_than_back_dating_them(tmp_path, monkeypatch):
+    """The risk on upgrade: a library built up over months looks ancient and gets swept on the
+    first run. Pre-existing rows must get a full retention window instead."""
+    import db
+    import retention
+    monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "old.db"))
+    con = db.connect()
+    con.executescript(db.SCHEMA.replace(", created_at TEXT", "").replace(",\n  created_at TEXT", ""))
+    con.execute("INSERT INTO beans (name) VALUES ('Bean From Before')")
+    con.commit(); con.close()
+    assert "created_at" not in {r["name"] for r in db.connect().execute("PRAGMA table_info(beans)")}
+
+    db.init()
+    with db.tx() as c:
+        assert retention.sweep(c, 15)["total"] == 0            # not swept on the first run
+        assert c.execute("SELECT created_at FROM beans").fetchone()["created_at"] is not None

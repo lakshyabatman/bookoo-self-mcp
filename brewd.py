@@ -22,12 +22,19 @@ from starlette.responses import JSONResponse
 
 import bookoo_proto as bk
 import db
+import dialin
+import extraction as ex
 import phases as ph
+import retention
 from scale import Scale
 
 log = logging.getLogger("brewd")
 TOKEN = os.environ.get("BREWD_TOKEN", "")
 METHODS = ("espresso", "pourover", "switch", "aeropress", "immersion")
+# 0 disables the nightly sweep. See retention.py for what it does and does not touch.
+RETAIN_DAYS = int(os.environ.get("BREWD_RETENTION_DAYS", retention.RETAIN_DAYS))
+SWEEP_EVERY_S = 24 * 3600
+SWEEP_DELAY_S = 60          # let startup settle before the first sweep
 CONTEXT_KEYS = ("bean", "water", "grinder", "brewer", "grind_setting", "dose_g", "water_temp_c", "notes")
 
 
@@ -57,8 +64,10 @@ def _apply_context(con, ctx: dict, recipe: dict | None) -> dict:
 
 
 def _store_derived(con, brew_id: int, samples: list, method: str, recipe: dict | None,
-                   dose_g: float | None) -> dict:
-    phases, metrics = ph.analyze(samples, method)
+                   dose_g: float | None, derived: tuple[list[dict], dict] | None = None) -> dict:
+    """Store phases/metrics for a curve. Pass `derived` — the (phases, metrics) pair from
+    ph.derive() — when the caller already has it, so the segment analysis isn't run twice."""
+    phases, metrics = derived if derived is not None else ph.analyze(samples, method)
     adh = ph.adherence(recipe, phases, metrics, dose_g)
     if n := len(ph.suspects(samples)):
         metrics["suspect_spikes"] = n          # so list_brews shows a brew worth cleaning
@@ -86,10 +95,9 @@ def save_brew(started_at: str, samples: list) -> int:
         recipe = db.row(con.execute("SELECT * FROM recipes WHERE id = ?",
                                     (armed["recipe_id"],)).fetchone()) if armed and armed["recipe_id"] else None
         ctx = (armed or {}).get("context") or {}
-        if recipe or ctx.get("method"):
-            method, source = ctx.get("method") or recipe["method"], "recipe"
-        else:
-            method, source = ph.classify(samples), "auto"
+        known = (ctx.get("method") or recipe["method"]) if (recipe or ctx.get("method")) else None
+        source = "recipe" if known else "auto"
+        method, phase_list, metrics = ph.derive(samples, known)
         cols = _apply_context(con, ctx, recipe)
         cur = con.execute(
             "INSERT OR IGNORE INTO brews (started_at, method, method_source, recipe_id, duration_s, "
@@ -102,7 +110,8 @@ def save_brew(started_at: str, samples: list) -> int:
         brew_id = cur.lastrowid
         con.executemany("INSERT OR IGNORE INTO samples VALUES (?,?,?,?)",
                         [(brew_id, int(t * 1000), w, f) for t, w, f in samples])
-        metrics = _store_derived(con, brew_id, samples, method, recipe, cols["dose_g"])
+        metrics = _store_derived(con, brew_id, samples, method, recipe, cols["dose_g"],
+                                 (phase_list, metrics))
     log.info("saved brew %s (%s): %s", brew_id, method, metrics)
     return brew_id
 
@@ -160,14 +169,13 @@ def reprocess(brew_id: int | None = None) -> int:
             recipe = db.row(con.execute("SELECT * FROM recipes WHERE id = ?",
                                         (b["recipe_id"],)).fetchone()) if b["recipe_id"] else None
             s = _samples(con, i, b)
-            method = b["method"]
-            if b["method_source"] == "auto" and s:
-                # an auto-detected method is derived too, so excluding a spike that fooled
-                # classify() must be able to correct it. A method set by user/recipe stands.
-                method = ph.classify(s)
-                if method != b["method"]:
-                    con.execute("UPDATE brews SET method = ? WHERE id = ?", (method, i))
-            _store_derived(con, i, s, method, recipe, b["dose_g"])
+            # an auto-detected method is derived too, so excluding a spike that fooled
+            # classify() must be able to correct it. A method set by user/recipe stands.
+            auto = b["method_source"] == "auto" and bool(s)
+            method, phase_list, metrics = ph.derive(s, None if auto else b["method"])
+            if auto and method != b["method"]:
+                con.execute("UPDATE brews SET method = ? WHERE id = ?", (method, i))
+            _store_derived(con, i, s, method, recipe, b["dose_g"], (phase_list, metrics))
     return len(ids)
 
 
@@ -187,6 +195,10 @@ def brew_out(d: dict) -> dict:
     out = d.get("metrics", {}).get("yield_g") or d.get("metrics", {}).get("total_water_g")
     if d.get("dose_g") and out:
         d["ratio"] = f"1:{out / d['dose_g']:.2f}"
+    # Derived on read, not stored: the beverage-mass assumption can improve (or be replaced by a
+    # weighed beverage_g) without needing a reprocess over every brew.
+    if e := ex.extraction(d.get("method"), d.get("dose_g"), out, d.get("tds"), d.get("beverage_g")):
+        d["extraction"] = e
     return d
 
 
@@ -206,7 +218,14 @@ mcp = MCPServer(
         "AeroPress press force shows as extra grams. Unknown beans/waters/gear named in any tool are "
         "created automatically. scale_setting changes the dose, beep, auto-off and flow smoothing; "
         "the scale's weight/flow/ratio mode cannot be changed over Bluetooth — the user must press "
-        "the button on the scale."),
+        "the button on the scale. "
+        "If the user gives a refractometer reading, record it with annotate_brew(tds=...) as a "
+        "percentage — that plus the dose gives extraction yield, which appears under "
+        "`extraction` on every brew and is the one number that says which way to move the grind. "
+        "For a brewer sitting on the scale the beverage mass is estimated (water poured minus "
+        "what the bed retains); if the user weighs the cup, pass beverage_g too and the estimate "
+        "is replaced. When asked what to change next, call suggest_dial_in narrowed to one bean "
+        "or recipe, and pass on its caveats — grind moves extraction, ratio moves strength."),
 )
 
 
@@ -327,15 +346,17 @@ async def save_recipe(slug: str, method: str, name: str | None = None, dose_g: f
         return {"error": f"method must be one of {METHODS}"}
     with db.tx() as con:
         con.execute(
+            # created_at is deliberately absent from the UPDATE: editing a recipe must not reset
+            # its age, or a recipe touched every fortnight would never be old enough to report.
             "INSERT INTO recipes (slug, name, method, brewer_id, grinder_id, water_id, dose_g, water_g, "
-            "temp_c, grind_setting, steps, notes) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
+            "temp_c, grind_setting, steps, notes, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(slug) DO UPDATE SET name=excluded.name, method=excluded.method, "
             "brewer_id=excluded.brewer_id, grinder_id=excluded.grinder_id, water_id=excluded.water_id, "
             "dose_g=excluded.dose_g, water_g=excluded.water_g, temp_c=excluded.temp_c, "
             "grind_setting=excluded.grind_setting, steps=excluded.steps, notes=excluded.notes",
             (slug, name or slug, method, db.resolve(con, "gear", brewer, kind="brewer"),
              db.resolve(con, "gear", grinder, kind="grinder"), db.resolve(con, "waters", water),
-             dose_g, water_g, temp_c, grind_setting, json.dumps(steps or []), notes))
+             dose_g, water_g, temp_c, grind_setting, json.dumps(steps or []), notes, db.stamp()))
     return next(r for r in await list_recipes() if r["slug"] == slug)
 
 
@@ -494,9 +515,16 @@ async def annotate_brew(brew_id: int | None = None, method: str | None = None, r
                         brewer: str | None = None, grind_setting: str | None = None,
                         dose_g: float | None = None, water_temp_c: float | None = None,
                         rating: int | None = None, tds: float | None = None,
+                        beverage_g: float | None = None,
                         tasting_notes: str | None = None) -> dict:
     """Fill in or correct details on a brew (latest if brew_id omitted). Changing method or recipe
-    re-runs phase detection."""
+    re-runs phase detection.
+
+    tds is the refractometer reading as a PERCENTAGE (filter ~1.2-1.45, espresso ~7-12). With a
+    dose it yields extraction yield, which is the number that actually tells you which way to
+    move the grind. beverage_g is the drink weighed in the cup — only worth recording for a
+    brewer that sits on the scale (V60, Switch, AeroPress), where the logged weight is water
+    poured and some of it stays in the bed; given it, EY stops being an estimate."""
     if method and method not in METHODS:
         return {"error": f"method must be one of {METHODS}"}
     with db.tx() as con:
@@ -504,6 +532,7 @@ async def annotate_brew(brew_id: int | None = None, method: str | None = None, r
             brew_id = con.execute("SELECT id FROM brews ORDER BY started_at DESC LIMIT 1").fetchone()["id"]
         sets: dict = {k: v for k, v in dict(grind_setting=grind_setting, dose_g=dose_g,
                                              water_temp_c=water_temp_c, rating=rating, tds=tds,
+                                             beverage_g=beverage_g,
                                              tasting_notes=tasting_notes).items() if v is not None}
         if method:
             sets.update(method=method, method_source="user")
@@ -536,12 +565,164 @@ async def brew_stats(days: int = 30, method: str | None = None, recipe: str | No
     avg = {k: round(statistics.mean(v), 2) for k in keys
            if (v := [r["metrics"][k] for r in rows if isinstance(r.get("metrics", {}).get(k), (int, float))])}
     top = sorted((r for r in rows if r.get("rating")), key=lambda r: -r["rating"])[:5]
-    return {"count": len(rows), "by_method": {m: sum(r["method"] == m for r in rows)
-                                              for m in {r["method"] for r in rows}},
-            "avg_metrics": avg,
-            "top_rated": [{k: r.get(k) for k in ("id", "started_local", "method", "recipe", "bean",
-                                                   "water", "grind_setting", "rating", "ratio", "tasting_notes")}
-                          for r in top]}
+    out = {"count": len(rows), "by_method": {m: sum(r["method"] == m for r in rows)
+                                             for m in {r["method"] for r in rows}},
+           "avg_metrics": avg,
+           "top_rated": [{k: r.get(k) for k in ("id", "started_local", "method", "recipe", "bean",
+                                                "water", "grind_setting", "rating", "ratio",
+                                                "tasting_notes")}
+                         for r in top]}
+    measured = [r for r in rows if (r.get("extraction") or {}).get("ey_pct")]
+    if measured:
+        es = [r["extraction"] for r in measured]
+        bands = [e["ey_band"] for e in es]
+        out["extraction"] = {
+            "measured_brews": len(es),
+            "avg_ey_pct": round(statistics.mean(e["ey_pct"] for e in es), 2),
+            "avg_tds_pct": round(statistics.mean(e["tds_pct"] for e in es), 3),
+            "ey_target_pct": list(ex.EY_TARGET),
+            "ey_bands": {b: bands.count(b) for b in sorted(set(bands))},
+            # closest to the middle of the 18-22% window, i.e. the most textbook extraction
+            "closest_to_target": min(
+                ({"id": r["id"], "ey_pct": r["extraction"]["ey_pct"], "rating": r.get("rating"),
+                  "grind_setting": r.get("grind_setting")} for r in measured),
+                key=lambda r: abs(r["ey_pct"] - sum(ex.EY_TARGET) / 2)),
+        }
+    rated_unmeasured = len(rows) - len(measured)
+    if rated_unmeasured:
+        out["note"] = (f"{rated_unmeasured} of {len(rows)} brews have no TDS, so they contribute "
+                       f"nothing to extraction yield — log tds to make these averages mean more")
+    return out
+
+
+@mcp.tool()
+async def suggest_dial_in(bean: str | None = None, recipe: str | None = None,
+                          method: str | None = None, days: int = 90, limit: int = 20) -> dict:
+    """What to change on the next brew, from what's already logged. Narrow it to one bean and/or
+    recipe — advice across different coffees is meaningless.
+
+    Returns ranked `suggestions`, each with the brews it came from and a confidence. Strongest
+    signal is measured extraction yield (needs `tds` on the brews); failing that it reads the
+    tasting-note vocabulary, the ratings against the grind, and the timings. `varied` lists what
+    else moved across those brews, and `caveat` appears when more than one thing changed, because
+    then it isn't a controlled comparison. `to_sharpen_this` says what to start recording.
+
+    Grind and ratio are kept separate on purpose: grind/time move extraction yield, ratio moves
+    strength. Report the suggestions as suggestions — nothing here is measured truth unless the
+    brews carry TDS."""
+    if method and method not in METHODS:
+        return {"error": f"method must be one of {METHODS}"}
+    since = (now() - timedelta(days=days)).isoformat()
+    rows = await list_brews(limit=limit, since=since, method=method, bean=bean, recipe=recipe)
+    out = dialin.suggest(rows, method or (rows[0].get("method") if rows else None))
+    out["filter"] = {k: v for k, v in dict(bean=bean, recipe=recipe, method=method,
+                                           days=days).items() if v is not None}
+    return out
+
+
+def _references(con, col: str, rid: int) -> dict:
+    """How many brews/recipes point at a library row, so a delete can be honest about it."""
+    counts = {}
+    for table in ("brews", "recipes"):
+        cols = {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
+        if col in cols:
+            n = con.execute(f"SELECT count(*) c FROM {table} WHERE {col} = ?", (rid,)).fetchone()["c"]
+            if n:
+                counts[table] = n
+    return counts
+
+
+@mcp.tool()
+async def delete_recipe(slug: str, force: bool = False) -> dict:
+    """Delete a recipe. Brews that used it are KEPT — they just stop being linked, and their
+    recipe adherence is dropped. If any brew references it the call refuses until force=True,
+    so the user can be told what they're about to unlink first."""
+    with db.tx() as con:
+        r = con.execute("SELECT * FROM recipes WHERE slug = ?", (slug,)).fetchone()
+        if not r:
+            return {"error": f"no recipe '{slug}'",
+                    "recipes": [x["slug"] for x in con.execute("SELECT slug FROM recipes")]}
+        used = con.execute("SELECT count(*) c FROM brews WHERE recipe_id = ?", (r["id"],)).fetchone()["c"]
+        if used and not force:
+            return {"error": f"{used} brew(s) use '{slug}'. Deleting it unlinks them and clears "
+                             f"their adherence, but keeps the brews. Pass force=True to go ahead.",
+                    "brews_affected": used}
+        ids = [x["id"] for x in con.execute("SELECT id FROM brews WHERE recipe_id = ?", (r["id"],))]
+        con.execute("UPDATE brews SET recipe_id = NULL, adherence = NULL WHERE recipe_id = ?", (r["id"],))
+        con.execute("DELETE FROM armed WHERE recipe_id = ?", (r["id"],))
+        con.execute("DELETE FROM recipes WHERE id = ?", (r["id"],))
+    log.info("deleted recipe %s (unlinked %s brews)", slug, len(ids))
+    return {"deleted": True, "recipe": slug, "brews_unlinked": ids}
+
+
+@mcp.tool()
+async def delete_library_item(kind: str, name: str, force: bool = False) -> dict:
+    """Delete a bean, water or piece of gear. kind = bean | water | gear. Brews and recipes that
+    reference it are KEPT and simply lose that field; the call refuses until force=True if
+    anything references it. Useful for clearing out typos — note that any tool naming an unknown
+    bean/water/gear creates it, so the library picks up misspellings."""
+    spec = {"bean": ("beans", ["bean_id"]), "water": ("waters", ["water_id"]),
+            "gear": ("gear", ["grinder_id", "brewer_id"])}
+    if kind not in spec:
+        return {"error": "kind must be bean | water | gear"}
+    table, cols = spec[kind]
+    with db.tx() as con:
+        r = con.execute(f"SELECT * FROM {table} WHERE lower(name) = lower(?)", (name,)).fetchone()
+        if not r:
+            return {"error": f"no {kind} '{name}'",
+                    kind: [x["name"] for x in con.execute(f"SELECT name FROM {table} ORDER BY name")]}
+        refs = {c: _references(con, c, r["id"]) for c in cols}
+        refs = {c: v for c, v in refs.items() if v}
+        if refs and not force:
+            return {"error": f"'{r['name']}' is still referenced. Deleting it clears that field on "
+                             f"those rows but keeps them. Pass force=True to go ahead.",
+                    "references": refs}
+        for c in cols:
+            for t in ("brews", "recipes"):
+                have = {x["name"] for x in con.execute(f"PRAGMA table_info({t})")}
+                if c in have:
+                    con.execute(f"UPDATE {t} SET {c} = NULL WHERE {c} = ?", (r["id"],))
+        con.execute(f"DELETE FROM {table} WHERE id = ?", (r["id"],))
+    log.info("deleted %s %s", kind, r["name"])
+    return {"deleted": True, "kind": kind, "name": r["name"], "references_cleared": refs}
+
+
+@mcp.tool()
+async def cleanup_storage(days: int = RETAIN_DAYS, apply: bool = False) -> dict:
+    """Remove stored rows that belong to no brew. Defaults to a PREVIEW — call it with
+    apply=True to actually delete, and show the user the preview first.
+
+    Naming an unknown bean/water/gear in any tool creates it, so the library collects typos and
+    coffees that never got brewed. This sweeps library rows that are older than `days`, hold
+    nothing but a name, and are referenced by no brew or recipe — plus an expired armed slot and
+    any sample/phase whose brew is gone. It runs on its own once a day; this tool is for running
+    it now or seeing what it would take.
+
+    Recipes, and library rows with details somebody typed (a roaster, water chemistry, notes),
+    are NEVER swept — they come back under `needs_a_decision` for the user to confirm, then go
+    via delete_recipe / delete_library_item. No brew is ever touched."""
+    if days < 1:
+        return {"error": "days must be at least 1 (pass BREWD_RETENTION_DAYS=0 in the service "
+                         "environment to turn the automatic sweep off instead)"}
+    with db.tx() as con:
+        return retention.sweep(con, days, apply=apply)
+
+
+async def sweep_loop(days: int) -> None:
+    """The cron. brewd is already a long-running process, so this is a task rather than a crontab
+    entry — one service to install, and nothing to go stale if the code moves."""
+    await asyncio.sleep(SWEEP_DELAY_S)
+    while True:
+        try:
+            with db.tx() as con:
+                r = retention.sweep(con, days, apply=True)
+            if r["total"]:
+                log.info("retention sweep removed %s: %s", r["total"], r["swept"])
+            if d := r.get("needs_a_decision"):
+                log.info("retention: %s left for the user to decide on", {k: len(v) for k, v in d.items()})
+        except Exception:  # noqa: BLE001
+            log.exception("retention sweep failed")      # never take the server down with it
+        await asyncio.sleep(SWEEP_EVERY_S)
 
 
 @mcp.custom_route("/health", methods=["GET"])
@@ -577,7 +758,11 @@ async def main(host: str, port: int, with_scale: bool) -> None:
     app = BearerAuth(mcp.streamable_http_app(host=host, transport_security=security))
     server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="info"))
     tasks = [server.serve()] + ([scale.run()] if with_scale else [])
-    log.info("brewd listening on %s:%s (scale %s)", host, port, "on" if with_scale else "off")
+    if RETAIN_DAYS > 0:
+        tasks.append(sweep_loop(RETAIN_DAYS))
+    log.info("brewd listening on %s:%s (scale %s, retention %s)", host, port,
+             "on" if with_scale else "off",
+             f"{RETAIN_DAYS}d" if RETAIN_DAYS > 0 else "off")
     await asyncio.gather(*tasks)
 
 
@@ -587,10 +772,17 @@ if __name__ == "__main__":
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--no-scale", action="store_true", help="run without Bluetooth (testing)")
     ap.add_argument("--reprocess", action="store_true", help="re-run phase detection on all brews")
+    ap.add_argument("--cleanup", action="store_true",
+                    help="preview the retention sweep (rows belonging to no brew) and exit")
+    ap.add_argument("--apply", action="store_true", help="with --cleanup: actually delete")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     if a.reprocess:
         db.init(); print(f"reprocessed {reprocess()} brews")
+    elif a.cleanup:
+        db.init()
+        with db.tx() as con:
+            print(json.dumps(retention.sweep(con, max(1, RETAIN_DAYS), apply=a.apply), indent=2))
     else:
         if not TOKEN:
             raise SystemExit("set BREWD_TOKEN first (e.g. export BREWD_TOKEN=$(openssl rand -hex 24))")
