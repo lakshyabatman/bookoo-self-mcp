@@ -24,6 +24,7 @@ SPIKE_MAD = 4.0        # flag |w - median| > this many MADs ...
 SPIKE_MIN_G = 3.0      # ... and at least this many grams, so scale noise never qualifies
 SPIKE_MAX_S = 2.0      # longer excursions are real brewing (e.g. an AeroPress press), not a knock
 LIFT_G = 1.0           # back within this of the starting weight for good = the cup was lifted
+FINAL_SAMPLES = 5      # the final weight is the median of the last 0.5 s at 10 Hz
 
 
 Sample = list  # [t_s, weight_g, flow_gps]
@@ -145,18 +146,30 @@ def suspects(s: list[Sample]) -> list[dict]:
 def before_lift(s: list[Sample]) -> list[Sample]:
     """The curve up to the cup (or brewer) being lifted off before the timer stopped.
 
-    Lifting it takes the scale back to its starting weight, or below when the cup was tared on,
-    and it stays there. Left in, that drop reads as a ~0 g or -250 g yield, and as a press to
-    classify(). A press only falls back to the liquid's weight, so it is never cut."""
+    Lifting it takes the scale back to its starting weight, or below when the cup was tared on.
+    Left in, that drop reads as a ~0 g or -250 g yield, and as a press to classify(). The lift is
+    the first sample at that level after which most of the curve stays there, so a drip or the
+    cup set down for a moment doesn't undo it. A press only falls back to the liquid's weight."""
     if not s:
         return s
     floor = s[0][1] + LIFT_G
-    last = max((i for i, (_, w, _) in enumerate(s) if w > floor), default=None)
-    return s if last is None else s[:last + 1]
+    low = [w <= floor for _, w, _ in s]
+    first_high = next((i for i, x in enumerate(low) if not x), None)
+    if first_high is None:                  # nothing ever went on the scale
+        return s
+    cut, lows = len(s), 0                   # lows: low samples in s[i:]
+    for i in range(len(s) - 1, first_high, -1):
+        lows += low[i]
+        if low[i] and 2 * lows >= len(s) - i:
+            cut = i
+    return s[:cut]
 
 
 def final_weight(s: list[Sample]) -> float:
-    return round(max(w for _, w, _ in before_lift(s)[-20:]), 1) if s else 0.0
+    """Weight at the end, before any lift: the median of the last half second, so a squeeze on
+    the cup as it's picked up doesn't count."""
+    tail = before_lift(s)[-FINAL_SAMPLES:]
+    return round(statistics.median(w for _, w, _ in tail), 1) if tail else 0.0
 
 
 def classify(s: list[Sample]) -> str:

@@ -164,3 +164,13 @@ def test_a_lift_to_the_tare_level_is_cut_but_a_press_is_not():
     assert ph.before_lift(shot) == shot
     press = sim.run_session("aeropress")[1]
     assert ph.before_lift(press) == press and ph.classify(press) == "aeropress"
+
+
+def test_a_drip_after_the_lift_or_a_squeeze_on_the_cup_does_not_move_the_yield():
+    import phases as ph
+    tail = [[30 + i / 10, -250.0, 0] for i in range(50)]
+    tail[30][1] = 4.0                                        # a drip onto the tared spot
+    squeezed = _shot()
+    squeezed[-1][1] = 45.0                                   # gripping the cup to lift it
+    assert ph.final_weight(_shot() + tail) == 36 and ph.classify(_shot() + tail) == "espresso"
+    assert ph.final_weight(squeezed + tail) == 36
