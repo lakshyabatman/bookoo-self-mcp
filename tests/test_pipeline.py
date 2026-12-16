@@ -444,3 +444,114 @@ def test_migration_dates_existing_rows_rather_than_back_dating_them(tmp_path, mo
     with db.tx() as c:
         assert retention.sweep(c, 15)["total"] == 0            # not swept on the first run
         assert c.execute("SELECT created_at FROM beans").fetchone()["created_at"] is not None
+
+
+# ------------------------------------------------------------- regressions from the #1 review
+
+def test_gear_no_column_can_reference_is_never_swept(brewd):
+    """The schema has only grinder_id and brewer_id, so a machine / basket / filter is
+    unreferenced by construction. Sweeping it deleted an espresso machine 15 days after it was
+    registered. A typo'd grinder must still go, or the sweep stops doing its job."""
+    import db
+    import retention
+    with db.tx() as con:
+        for name, kind in (("Linea Mini", "machine"), ("VST 18g Basket", "basket"),
+                           ("Abaca Filter", "filter"), ("Spare Thing", "other"),
+                           ("Typo Grindr", "grinder"), ("Old Dripper", "brewer")):
+            db.resolve(con, "gear", name, kind=kind)
+        db.resolve(con, "gear", "Added By Hand")          # no kind: a deliberate save_library_item
+        _age(con, "gear", 40)
+        r = retention.sweep(con, 15, apply=True)
+    assert r["removed"] == {"gear": 2}
+    assert sorted(r["swept"]["gear"]) == ["Old Dripper", "Typo Grindr"]
+    kept = {g["name"]: g for g in r["needs_a_decision"]["gear"]}
+    assert sorted(kept) == ["Abaca Filter", "Added By Hand", "Linea Mini", "Spare Thing",
+                            "VST 18g Basket"]
+    assert "can never stop looking unreferenced" in kept["Linea Mini"]["why_kept"]
+    assert sorted(g["name"] for g in asyncio.run(brewd.list_library())["gear"]) == \
+        ["Abaca Filter", "Added By Hand", "Linea Mini", "Spare Thing", "VST 18g Basket"]
+
+
+def test_out_of_band_tds_yields_no_extraction_at_all():
+    """An espresso typed as 1.4 instead of 14 computes to ~3% EY. Warning and carrying on meant a
+    verdict and a brew_stats average presented a typo as a measurement."""
+    import extraction as ex
+    e = ex.extraction("espresso", 18, 38, 1.4)
+    assert "tds_warning" in e and "check the units" in e["tds_warning"]
+    for absent in ("ey_pct", "ey_band", "verdict"):
+        assert absent not in e, absent
+    assert ex.extraction("espresso", 18, 38, 9.5)["ey_pct"] == pytest.approx(20.06, abs=0.01)
+    assert ex.extraction("pourover", 15, 250, 1.38)["ey_pct"] == pytest.approx(20.24, abs=0.01)
+
+
+def test_out_of_band_tds_stays_out_of_brew_stats(brewd):
+    import sim
+    bid = brewd.save_brew("2026-12-06T08:00:00+00:00", sim.run_session("espresso")[1])
+    asyncio.run(brewd.annotate_brew(bid, dose_g=18, tds=1.4))     # meant 14
+    assert "extraction" not in asyncio.run(brewd.brew_stats())
+    b = asyncio.run(brewd.get_brew(bid, curve_points=0))
+    assert "verdict" not in b["extraction"] and "tds_warning" in b["extraction"]
+
+
+def test_cleanup_cli_honours_the_off_switch(tmp_path, monkeypatch):
+    """--cleanup used max(1, RETAIN_DAYS), so the setting documented as "off" swept with a
+    one-day window. Runs the real CLI: the bug lived in __main__, which no in-process call
+    reaches."""
+    import subprocess
+    import sys
+    from datetime import datetime, timedelta, timezone
+
+    import db
+    dbp = tmp_path / "cli.db"
+    monkeypatch.setattr(db, "DB_PATH", str(dbp))
+    db.init()
+    with db.tx() as con:
+        db.resolve(con, "beans", "Bean From Two Days Ago")
+        con.execute("UPDATE beans SET created_at = ?",
+                    ((datetime.now(timezone.utc) - timedelta(days=2)).isoformat(timespec="seconds"),))
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    def run(*args, days_env="0"):
+        return subprocess.run([sys.executable, "brewd.py", "--cleanup", *args], cwd=root, text=True,
+                              capture_output=True,
+                              env={**os.environ, "BREWD_DB": str(dbp),
+                                   "BREWD_RETENTION_DAYS": days_env})
+
+    off = run("--apply")
+    assert off.returncode == 1 and "retention is disabled" in off.stderr
+    with db.tx() as con:                                   # the two-day-old bean is still there
+        assert con.execute("SELECT count(*) c FROM beans").fetchone()["c"] == 1
+
+    # An explicit window still works with the nightly sweep off. 30 days keeps a 2-day-old row
+    # (the window is a minimum age, not a maximum); 1 day reaches it.
+    assert run("--days", "30", "--apply").returncode == 0
+    with db.tx() as con:
+        assert con.execute("SELECT count(*) c FROM beans").fetchone()["c"] == 1
+    assert run("--days", "1", "--apply").returncode == 0
+    with db.tx() as con:
+        assert con.execute("SELECT count(*) c FROM beans").fetchone()["c"] == 0
+
+
+def test_cleanup_storage_default_survives_retention_being_off(brewd, monkeypatch):
+    """days=RETAIN_DAYS in the signature bound at import, so with the sweep off every default
+    call errored, advising the user to set the value they had already set."""
+    import retention
+    monkeypatch.setattr(brewd, "RETAIN_DAYS", 0)
+    r = asyncio.run(brewd.cleanup_storage())
+    assert r["applied"] is False and r["retain_days"] == retention.RETAIN_DAYS
+    assert "error" not in r
+    assert "error" in asyncio.run(brewd.cleanup_storage(days=0))
+
+
+def test_a_bad_retention_value_cannot_stop_the_service_booting():
+    """brewd.env ships with other keys deliberately blank, so blank here is an idiom users copy.
+    int('') raised at import, before logging existed to say why."""
+    import retention
+    from brewd import _retention_days
+    assert _retention_days(None) == (retention.RETAIN_DAYS, None)
+    assert _retention_days("") == (retention.RETAIN_DAYS, None)
+    assert _retention_days("  ") == (retention.RETAIN_DAYS, None)
+    assert _retention_days("30") == (30, None)
+    assert _retention_days("-5") == (0, None)                 # clamped, i.e. off
+    days, complaint = _retention_days("fifteen")
+    assert days == retention.RETAIN_DAYS and "not a number" in complaint

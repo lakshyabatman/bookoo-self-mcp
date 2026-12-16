@@ -30,8 +30,22 @@ from scale import Scale
 log = logging.getLogger("brewd")
 TOKEN = os.environ.get("BREWD_TOKEN", "")
 METHODS = ("espresso", "pourover", "switch", "aeropress", "immersion")
-# 0 disables the nightly sweep. See retention.py for what it does and does not touch.
-RETAIN_DAYS = int(os.environ.get("BREWD_RETENTION_DAYS", retention.RETAIN_DAYS))
+def _retention_days(raw: str | None) -> tuple[int, str | None]:
+    """(days, complaint). Never raises: brewd.env ships with other keys deliberately blank, so a
+    blank or fat-fingered value here is expected, and must not stop the service booting — least of
+    all at import, before logging exists to say why. 0 disables the nightly sweep."""
+    raw = (raw or "").strip()
+    if not raw:
+        return retention.RETAIN_DAYS, None
+    try:
+        return max(0, int(raw)), None
+    except ValueError:
+        return (retention.RETAIN_DAYS,
+                f"BREWD_RETENTION_DAYS={raw!r} is not a number; using {retention.RETAIN_DAYS}")
+
+
+# See retention.py for what the sweep does and does not touch.
+RETAIN_DAYS, RETAIN_COMPLAINT = _retention_days(os.environ.get("BREWD_RETENTION_DAYS"))
 SWEEP_EVERY_S = 24 * 3600
 SWEEP_DELAY_S = 60          # let startup settle before the first sweep
 CONTEXT_KEYS = ("bean", "water", "grinder", "brewer", "grind_setting", "dose_g", "water_temp_c", "notes")
@@ -662,7 +676,7 @@ async def delete_library_item(kind: str, name: str, force: bool = False) -> dict
 
 
 @mcp.tool()
-async def cleanup_storage(days: int = RETAIN_DAYS, apply: bool = False) -> dict:
+async def cleanup_storage(days: int | None = None, apply: bool = False) -> dict:
     """Remove stored rows that belong to no brew. Defaults to a PREVIEW — call it with
     apply=True to actually delete, and show the user the preview first.
 
@@ -675,9 +689,12 @@ async def cleanup_storage(days: int = RETAIN_DAYS, apply: bool = False) -> dict:
     Recipes, and library rows with details somebody typed (a roaster, water chemistry, notes),
     are NEVER swept — they come back under `needs_a_decision` for the user to confirm, then go
     via delete_recipe / delete_library_item. No brew is ever touched."""
+    # Not defaulted in the signature: that binds RETAIN_DAYS at import, so with the nightly sweep
+    # turned off every default call would error instead of previewing.
+    if days is None:
+        days = RETAIN_DAYS if RETAIN_DAYS > 0 else retention.RETAIN_DAYS
     if days < 1:
-        return {"error": "days must be at least 1 (pass BREWD_RETENTION_DAYS=0 in the service "
-                         "environment to turn the automatic sweep off instead)"}
+        return {"error": "days must be at least 1"}
     with db.tx() as con:
         return retention.sweep(con, days, apply=apply)
 
@@ -734,6 +751,8 @@ async def main(host: str, port: int, with_scale: bool) -> None:
     tasks = [server.serve()] + ([scale.run()] if with_scale else [])
     if RETAIN_DAYS > 0:
         tasks.append(sweep_loop(RETAIN_DAYS))
+    if RETAIN_COMPLAINT:
+        log.warning(RETAIN_COMPLAINT)
     log.info("brewd listening on %s:%s (scale %s, retention %s)", host, port,
              "on" if with_scale else "off",
              f"{RETAIN_DAYS}d" if RETAIN_DAYS > 0 else "off")
@@ -749,14 +768,21 @@ if __name__ == "__main__":
     ap.add_argument("--cleanup", action="store_true",
                     help="preview the retention sweep (rows belonging to no brew) and exit")
     ap.add_argument("--apply", action="store_true", help="with --cleanup: actually delete")
+    ap.add_argument("--days", type=int, help="with --cleanup: override the retention window")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     if a.reprocess:
         db.init(); print(f"reprocessed {reprocess()} brews")
     elif a.cleanup:
+        days = a.days if a.days is not None else RETAIN_DAYS
+        if days < 1:
+            # Was max(1, RETAIN_DAYS), which quietly swept with a ONE DAY window on exactly the
+            # setting documented as "off". An off switch has to be off everywhere.
+            raise SystemExit("retention is disabled (BREWD_RETENTION_DAYS=0) — pass --days N to "
+                             "sweep anyway")
         db.init()
         with db.tx() as con:
-            print(json.dumps(retention.sweep(con, max(1, RETAIN_DAYS), apply=a.apply), indent=2))
+            print(json.dumps(retention.sweep(con, days, apply=a.apply), indent=2))
     else:
         if not TOKEN:
             raise SystemExit("set BREWD_TOKEN first (e.g. export BREWD_TOKEN=$(openssl rand -hex 24))")

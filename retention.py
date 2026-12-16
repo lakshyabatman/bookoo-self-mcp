@@ -10,7 +10,8 @@ Swept once a row is older than `days` (default 15):
 
   * **bare orphan library rows** — a name and nothing else, which is precisely what `resolve()`
     creates, and which no brew or recipe references. `kind` on gear does not count as detail:
-    `resolve()` fills it in itself.
+    `resolve()` fills it in itself. Gear is only swept when its kind is one a column can point at
+    (grinder, brewer) — see REFERENCEABLE_GEAR_KINDS.
   * **an expired `armed` slot** — the "next brew is..." row is cleared when a brew lands, but if
     no brew ever lands it sits there past its own expiry indefinitely. Swept on its own
     `expires_at` rather than the retention window: that TTL is the user's.
@@ -48,6 +49,14 @@ LIBRARY = {
              ("notes",)),            # `kind` is set by resolve(), so it is not user detail
 }
 
+# Gear kinds that some column can actually point at. A machine, filter, basket or `other` is
+# referenced by NO column in brews or recipes — the schema has only grinder_id and brewer_id — so
+# such a row is unreferenced BY CONSTRUCTION and would look like clutter for ever. An espresso
+# machine is not clutter. Those kinds are reported, never swept. A NULL kind is treated the same
+# way: resolve() always sets grinder/brewer when it auto-creates, so a blank kind means somebody
+# added that row deliberately with save_library_item.
+REFERENCEABLE_GEAR_KINDS = ("grinder", "brewer")
+
 
 def _unreferenced(refs) -> str:
     """SQL fragment: this row is pointed at by nothing."""
@@ -66,7 +75,12 @@ def _orphans(con, table: str, cutoff: str) -> tuple[list[dict], list[dict]]:
         d = dict(r)
         extra = {k: d[k] for k in detail if d.get(k) not in (None, "")}
         out = {"id": d["id"], "name": d["name"], "created_at": d["created_at"]}
-        if extra:
+        if table == "gear" and (d.get("kind") or "") not in REFERENCEABLE_GEAR_KINDS:
+            detailed.append({**out, "detail": {"kind": d.get("kind")},
+                             "why_kept": "nothing in brews or recipes can reference a "
+                                         f"{d.get('kind') or 'kind-less'} row, so it can never "
+                                         "stop looking unreferenced"})
+        elif extra:
             detailed.append({**out, "detail": extra})
         else:
             bare.append(out)

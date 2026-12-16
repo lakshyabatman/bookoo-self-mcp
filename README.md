@@ -101,7 +101,8 @@ assumption in a number:
 
 So a pour-over EY is an estimate, and it says so in `beverage_basis`. Weigh the cup and tell
 Claude (*"the cup came to 228 g"*) and the estimate is replaced by the measurement. An espresso
-TDS entered as `1.4` instead of `14` gets flagged rather than silently producing a 3% EY.
+TDS entered as `1.4` instead of `14` is rejected with a note about the units — no EY is computed
+from it at all, so a typo can't reach a verdict or an average.
 
 Extraction appears on every brew in `get_brew` / `list_brews`, and `brew_stats` adds an
 `extraction` block (average EY, which side of the window you sit on, the most textbook shot).
@@ -142,6 +143,7 @@ journalctl -u brewd -n 100         # logs
                                                        # (needed after an update that bumps DETECTOR_VERSION)
 ~/brewd/.venv/bin/python ~/brewd/brewd.py --cleanup    # preview the retention sweep
 ~/brewd/.venv/bin/python ~/brewd/brewd.py --cleanup --apply
+~/brewd/.venv/bin/python ~/brewd/brewd.py --cleanup --days 30 --apply   # one-off window
 sqlite3 ~/brewd/brews.db 'select id, started_at, method, metrics from brews order by id desc limit 5'
 ```
 New columns are added by `db.init()` on startup, so an update needs no manual migration — but
