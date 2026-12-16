@@ -26,6 +26,7 @@ SPIKE_MAX_S = 2.0      # longer excursions are real brewing (e.g. an AeroPress p
 LIFT_G = 1.0           # the least a brew must add to the starting weight
 LIFT_FRAC = 0.2        # back below this share of the brew's weight for good = the cup was lifted
 FINAL_SAMPLES = 5      # the final weight is the median of the last 0.5 s at 10 Hz
+LIFT_EDGE_SAMPLES = 5  # a smoothed lift falls over at most 0.5 s
 
 
 Sample = list  # [t_s, weight_g, flow_gps]
@@ -110,6 +111,7 @@ def suspects(s: list[Sample]) -> list[dict]:
     seconds) from being mistaken for a knock. Deliberately takes no `method`: a spike can make a
     brew classify as aeropress, so a method-based guard would shield the very spike that caused it.
     """
+    s = before_lift(s)                     # a lifted cup, and what lands after it, isn't a knock
     if len(s) < 10:
         return []
     med = _rolling_median(s)
@@ -167,7 +169,8 @@ def before_lift(s: list[Sample]) -> list[Sample]:
         if low[i] and 2 * lows >= len(s) - i:
             cut = i
     if cut < len(s):                        # drop the cup on its way up, if the scale smooths it
-        while cut > first_high + 1 and floor < s[cut - 1][1] < s[cut - 2][1]:
+        stop = max(first_high + 1, cut - LIFT_EDGE_SAMPLES)  # but not a press that fell before it
+        while cut > stop and floor < s[cut - 1][1] < s[cut - 2][1]:
             cut -= 1
     return s[:cut]
 
