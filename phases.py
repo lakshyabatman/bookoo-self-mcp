@@ -10,7 +10,6 @@ Assumptions about what's on the scale (tared before starting):
 from __future__ import annotations
 
 import statistics
-from collections import deque
 
 DETECTOR_VERSION = 3
 POUR_RATE = 1.0        # g/s above this = pouring
@@ -24,7 +23,7 @@ SPIKE_WINDOW_S = 1.5   # half-width of the rolling median window
 SPIKE_MAD = 4.0        # flag |w - median| > this many MADs ...
 SPIKE_MIN_G = 3.0      # ... and at least this many grams, so scale noise never qualifies
 SPIKE_MAX_S = 2.0      # longer excursions are real brewing (e.g. an AeroPress press), not a knock
-HOLD_SAMPLES = 20      # ~2 s at 10 Hz: longer than SPIKE_MAX_S, so a knock is never "held"
+LIFT_G = 1.0           # back within this of the starting weight for good = the cup was lifted
 
 
 Sample = list  # [t_s, weight_g, flow_gps]
@@ -89,31 +88,6 @@ def _press(s: list[Sample], segs: list[tuple[int, int]]) -> tuple[int, int, floa
     return a, end, base, s[peak_i][1] - base
 
 
-def held_max(s: list[Sample], n: int = HOLD_SAMPLES) -> float:
-    """The heaviest weight the scale held for n samples in a row: the max of a rolling min.
-
-    Espresso yield, rather than the max of the last samples, which a cup lifted before the
-    timer stops takes to ~0, or about minus the cup's weight when it was tared on."""
-    if len(s) < n:
-        return min(w for _, w, _ in s)
-    best, window = float("-inf"), deque()   # indices of rising weights: window[0] is the min
-    for i, (_, w, _) in enumerate(s):
-        while window and s[window[-1]][1] >= w:
-            window.pop()
-        window.append(i)
-        if window[0] <= i - n:
-            window.popleft()
-        if i >= n - 1:
-            best = max(best, s[window[0]][1])
-    return best
-
-
-def final_weight(s: list[Sample], method: str) -> float:
-    if method == "espresso":
-        return round(held_max(s), 1)
-    return round(max(w for _, w, _ in s[-20:]), 1)
-
-
 def _rolling_median(s: list[Sample]) -> list[float]:
     out, lo, hi = [], 0, 0
     for t, _, _ in s:
@@ -168,7 +142,25 @@ def suspects(s: list[Sample]) -> list[dict]:
     return out
 
 
+def before_lift(s: list[Sample]) -> list[Sample]:
+    """The curve up to the cup (or brewer) being lifted off before the timer stopped.
+
+    Lifting it takes the scale back to its starting weight, or below when the cup was tared on,
+    and it stays there. Left in, that drop reads as a ~0 g or -250 g yield, and as a press to
+    classify(). A press only falls back to the liquid's weight, so it is never cut."""
+    if not s:
+        return s
+    floor = s[0][1] + LIFT_G
+    last = max((i for i, (_, w, _) in enumerate(s) if w > floor), default=None)
+    return s if last is None else s[:last + 1]
+
+
+def final_weight(s: list[Sample]) -> float:
+    return round(max(w for _, w, _ in before_lift(s)[-20:]), 1) if s else 0.0
+
+
 def classify(s: list[Sample]) -> str:
+    s = before_lift(s)
     if not s:
         return "pourover"
     if _press(s, _segments(s)):
@@ -180,7 +172,7 @@ def classify(s: list[Sample]) -> str:
 
 def analyze(s: list[Sample], method: str) -> tuple[list[dict], dict]:
     """Returns (phases, metrics) for a brew."""
-    phases, metrics = _analyze(s, method)
+    phases, metrics = _analyze(before_lift(s), method)
     for i, p in enumerate(phases):
         p["seq"] = i
     return phases, metrics
@@ -190,7 +182,7 @@ def _analyze(s: list[Sample], method: str) -> tuple[list[dict], dict]:
     if len(s) < 5:
         return [], {}
     end = len(s) - 1
-    final = final_weight(s, method)
+    final = final_weight(s)
 
     if method == "espresso":
         drip = next((i for i in range(len(s))

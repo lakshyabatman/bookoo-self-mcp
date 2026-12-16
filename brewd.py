@@ -73,7 +73,7 @@ def _store_derived(con, brew_id: int, samples: list, method: str, recipe: dict |
                 "duration_s = ?, final_weight_g = ? WHERE id = ?",
                 (json.dumps(metrics), json.dumps(adh) if adh else None, ph.DETECTOR_VERSION,
                  samples[-1][0] if samples else None,
-                 ph.final_weight(samples, method) if samples else None, brew_id))
+                 ph.final_weight(samples) if samples else None, brew_id))
     return metrics
 
 
@@ -96,7 +96,7 @@ def save_brew(started_at: str, samples: list) -> int:
             "final_weight_g, params, " + ", ".join(cols) + ") VALUES (?,?,?,?,?,?,?," +
             ",".join("?" * len(cols)) + ")",
             (started_at, method, source, recipe["id"] if recipe else None,
-             samples[-1][0], ph.final_weight(samples, method),
+             samples[-1][0], ph.final_weight(samples),
              json.dumps(p) if (p := {k: v for k, v in ctx.items() if k not in CONTEXT_KEYS}) else None,
              *cols.values()))
         brew_id = cur.lastrowid
