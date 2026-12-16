@@ -546,16 +546,38 @@ async def brew_stats(days: int = 30, method: str | None = None, recipe: str | No
                           for r in top]}
 
 
-def _rederive(ids: list[int]) -> list[int]:
-    """Re-derive each brew; return the ids that failed. One bad curve must not sink the rest."""
-    failed = []
-    for i in ids:
+def _wrapped(period: str) -> dict:
+    """Blocking half of brew_wrapped: re-derive what's stale, then read one consistent snapshot."""
+    end = now()
+    window = ((end - timedelta(days=wr.PERIODS[period])).isoformat(), end.isoformat())
+    in_window = " WHERE b.started_at BETWEEN ? AND ?"
+    with db.tx() as con:
+        stale = [r["id"] for r in con.execute(
+            "SELECT id FROM brews b" + in_window + " AND detector_version IS NOT ? "
+            "AND EXISTS (SELECT 1 FROM samples s WHERE s.brew_id = b.id)", (*window, ph.DETECTOR_VERSION))]
+    failed = set()
+    for i in stale:
         try:
             reprocess(i)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 — one bad curve must not sink the whole summary
             log.exception("re-deriving brew %s failed", i)
-            failed.append(i)
-    return failed
+            failed.add(i)
+    with db.tx() as con:
+        # one read transaction: a brew saved between these two SELECTs must not show up in
+        # rows without its curve. Excluded ranges are skipped, as _samples() does; a brew with
+        # no samples has no row in curves.
+        con.execute("BEGIN")
+        curves = {r["id"]: (r["peak"], r["held"]) for r in con.execute(
+            "SELECT b.id, MAX(s.weight_g) AS peak, SUM(s.weight_g >= ?) AS held "
+            "FROM brews b JOIN samples s ON s.brew_id = b.id" + in_window +
+            " AND NOT EXISTS (SELECT 1 FROM json_each(b.params, '$.excluded_ranges') x "
+            "WHERE s.t_ms BETWEEN json_extract(x.value, '$.from_ms') AND json_extract(x.value, '$.to_ms')) "
+            "GROUP BY b.id", (wr.MIN_BREWED_G, *window))}
+        rows = [brew_out(db.row(r)) for r in con.execute(BREW_SELECT + in_window, window)]
+    out = {"period": period, "from_local": local(window[0]), "to_local": local(window[1]),
+           **wr.summarize(rows, curves, failed)}
+    out["validation"]["reprocessed"] = [i for i in stale if i not in failed]
+    return out
 
 
 @mcp.tool()
@@ -568,29 +590,9 @@ async def brew_wrapped(period: Literal["1m", "3m", "1y"] = "1m") -> dict:
     on the scale or uncleaned spikes, are left out and listed under validation.excluded — offer
     clean_brew for spikes. `coverage` counts the brews carrying a dose, rating or TDS: say so
     when a figure rests on few."""
-    end = now()
-    window = ((end - timedelta(days=wr.PERIODS[period])).isoformat(), end.isoformat())
-    in_window = " WHERE b.started_at BETWEEN ? AND ?"
-    with db.tx() as con:
-        stale = [r["id"] for r in con.execute(
-            "SELECT id FROM brews b" + in_window + " AND detector_version IS NOT ? "
-            "AND EXISTS (SELECT 1 FROM samples s WHERE s.brew_id = b.id)", (*window, ph.DETECTOR_VERSION))]
-    # off the event loop: after a detector bump this is a year of curves, and the loop also
-    # carries the live BLE stream
-    failed = set(await asyncio.to_thread(_rederive, stale))
-    with db.tx() as con:
-        # peak of the kept curve (user-excluded ranges skipped, as _samples() does); a brew
-        # with no samples has no row here
-        peaks = {r["id"]: r["peak"] for r in con.execute(
-            "SELECT b.id, MAX(s.weight_g) AS peak FROM brews b JOIN samples s ON s.brew_id = b.id"
-            + in_window + " AND NOT EXISTS (SELECT 1 FROM json_each(b.params, '$.excluded_ranges') x "
-            "WHERE s.t_ms BETWEEN json_extract(x.value, '$.from_ms') AND json_extract(x.value, '$.to_ms')) "
-            "GROUP BY b.id", window)}
-        rows = [brew_out(db.row(r)) for r in con.execute(BREW_SELECT + in_window, window)]
-    out = {"period": period, "from_local": local(window[0]), "to_local": local(window[1]),
-           **wr.summarize(rows, peaks, failed)}
-    out["validation"]["reprocessed"] = [i for i in stale if i not in failed]
-    return out
+    # a thread, not the event loop: after a detector bump this re-derives a year of curves, and
+    # the loop also carries the live BLE stream
+    return await asyncio.to_thread(_wrapped, period)
 
 
 @mcp.custom_route("/health", methods=["GET"])

@@ -7,19 +7,23 @@ from datetime import datetime, timedelta
 
 PERIODS = {"1m": 30, "3m": 90, "1y": 365}     # days
 MIN_BREWED_G = 5.0      # a timer tap on an empty scale lasts long enough to save, but isn't a brew
+MIN_HELD_SAMPLES = 20   # ~2 s at the scale's 10 Hz: a real brew holds weight, a knock doesn't
 TOP_N = 3
 FAVOURITES = ("method", "recipe", "bean", "grinder", "brewer")
 
 
-def problem(b: dict, peak_g: float | None, failed: set[int]) -> str | None:
-    """Why a brew can't be trusted in a summary, or None if it can. peak_g is the curve's
-    heaviest kept sample, not final_weight_g: that is read off the last few samples, so a cup
-    lifted before the timer stops would make a real brew look empty."""
+def problem(b: dict, curve: tuple[float, int] | None, failed: set[int]) -> str | None:
+    """Why a brew can't be trusted in a summary, or None if it can. curve is (peak_g, held):
+    the kept curve's heaviest sample and how many samples sat at MIN_BREWED_G or more.
+
+    Judged on the whole curve, not final_weight_g, which is read off the last few samples — a
+    cup lifted before the timer stops would make a real brew look empty. And on held weight,
+    not the peak alone: suspects() can't see the edges of a curve, so a knock there would pass."""
     if b["id"] in failed:
         return "reprocess_failed"           # its metrics are still the stale ones
-    if peak_g is None:
+    if curve is None:
         return "no_curve"
-    if peak_g < MIN_BREWED_G:
+    if curve[1] < MIN_HELD_SAMPLES:
         return "nothing_brewed"
     if (b.get("metrics") or {}).get("suspect_spikes"):
         return "unresolved_spikes"
@@ -34,13 +38,13 @@ def _longest_streak(days: list) -> int:
     return best
 
 
-def summarize(rows: list[dict], peaks: dict[int, float], failed: set[int]) -> dict:
-    """rows are brew_out() dicts; peaks maps brew id -> peak weight for brews with a curve;
+def summarize(rows: list[dict], curves: dict[int, tuple[float, int]], failed: set[int]) -> dict:
+    """rows are brew_out() dicts; curves maps brew id -> (peak_g, held) for brews with samples;
     failed holds stale brews that could not be re-derived."""
     excluded: dict[str, list[int]] = {}
     good = []
     for b in rows:
-        if why := problem(b, peaks.get(b["id"]), failed):
+        if why := problem(b, curves.get(b["id"]), failed):
             excluded.setdefault(why, []).append(b["id"])
         else:
             good.append(b)
@@ -53,7 +57,7 @@ def summarize(rows: list[dict], peaks: dict[int, float], failed: set[int]) -> di
     doses = [b["dose_g"] for b in good if b.get("dose_g")]
     ratings = [b["rating"] for b in good if b.get("rating")]
     # the derived figure (it nets out AeroPress press force), else the peak when that reads 0
-    brewed = [(m := b.get("metrics") or {}).get("total_water_g") or m.get("yield_g") or peaks[b["id"]]
+    brewed = [(m := b.get("metrics") or {}).get("total_water_g") or m.get("yield_g") or curves[b["id"]][0]
               for b in good]
     out.update(
         brew_days=len(days),

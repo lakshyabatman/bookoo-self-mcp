@@ -185,15 +185,26 @@ def test_wrapped_on_an_empty_log(brewd):
     assert w["brews"] == 0 and w["validation"] == {"checked": 0, "excluded": {}, "reprocessed": []}
 
 
-def test_wrapped_judges_a_brew_by_its_peak_not_its_last_samples():
+def test_wrapped_judges_a_brew_by_its_whole_curve_not_its_last_samples():
     import wrapped as wr
     lifted = {"id": 1, "final_weight_g": 0.0, "metrics": {"yield_g": 0.0}}    # cup off before stop
-    assert wr.problem(lifted, peak_g=38.0, failed=set()) is None
-    assert wr.problem(lifted, peak_g=0.3, failed=set()) == "nothing_brewed"
-    assert wr.problem(lifted, peak_g=None, failed=set()) == "no_curve"
-    assert wr.problem(lifted, peak_g=38.0, failed={1}) == "reprocess_failed"
-    w = wr.summarize([{**lifted, "started_at": "2026-12-01T08:00:00+00:00"}], {1: 38.0}, set())
+    assert wr.problem(lifted, (38.0, 300), failed=set()) is None
+    assert wr.problem(lifted, (0.3, 0), failed=set()) == "nothing_brewed"
+    assert wr.problem(lifted, (40.0, 6), failed=set()) == "nothing_brewed"      # a knock, not a brew
+    assert wr.problem(lifted, None, failed=set()) == "no_curve"
+    assert wr.problem(lifted, (38.0, 300), failed={1}) == "reprocess_failed"
+    w = wr.summarize([{**lifted, "started_at": "2026-12-01T08:00:00+00:00"}], {1: (38.0, 300)}, set())
     assert w["brews"] == 1 and w["brewed_g"] == 38
+
+
+def test_wrapped_ignores_a_knock_the_spike_detector_cannot_see(brewd):
+    import phases as ph
+    import sim
+    tap = [[t / 10, 0.1, 0] for t in range(100)]
+    knocked = sim.with_spike(tap, 9.6, g=40)                 # in the last 0.5 s: no window after it
+    assert ph.suspects(knocked) == []
+    bid = brewd.save_brew(_ago(brewd, 1), knocked)
+    assert asyncio.run(brewd.brew_wrapped("1m"))["validation"]["excluded"] == {"nothing_brewed": [bid]}
 
 
 def test_wrapped_peak_ignores_a_cleaned_spike_on_an_empty_scale(brewd):
