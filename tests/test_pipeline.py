@@ -555,3 +555,47 @@ def test_migration_dates_existing_rows_rather_than_back_dating_them(tmp_path, mo
     with db.tx() as c:
         assert retention.sweep(c, 15)["total"] == 0            # not swept on the first run
         assert c.execute("SELECT created_at FROM beans").fetchone()["created_at"] is not None
+
+
+def _ago(brewd, days):
+    return (brewd.now() - brewd.timedelta(days=days)).isoformat(timespec="seconds")
+
+
+def test_wrapped_counts_only_validated_brews_in_the_window(brewd):
+    import db
+    import sim
+    v60 = sim.run_session("v60")[1]
+    good = [brewd.save_brew(_ago(brewd, d), v60) for d in (1, 2, 3, 10)]
+    spiked = brewd.save_brew(_ago(brewd, 4), sim.with_spike(v60, 150))
+    empty = brewd.save_brew(_ago(brewd, 5), [[t / 10, 0.1, 0] for t in range(100)])
+    brewd.save_brew(_ago(brewd, 60), v60)                      # outside 1m, inside 3m
+    asyncio.run(brewd.annotate_brew(good[0], bean="Kiambu", rating=4))
+    asyncio.run(brewd.annotate_brew(good[1], bean="Kiambu", rating=5, dose_g=15))
+    with db.tx() as con:                                       # a curve that went missing
+        con.execute("DELETE FROM samples WHERE brew_id = ?", (good[3],))
+
+    w = asyncio.run(brewd.brew_wrapped("1m"))
+    assert w["validation"]["checked"] == 6
+    assert w["validation"]["excluded"] == {"no_curve": [good[3]], "unresolved_spikes": [spiked],
+                                           "nothing_brewed": [empty]}
+    assert w["brews"] == 3 and w["longest_streak_days"] == 3
+    assert w["favourites"]["bean"] == [("Kiambu", 2)]
+    assert w["best_brew"]["id"] == good[1] and w["avg_rating"] == 4.5
+    assert w["coffee_g"] == 15 and w["coverage"] == {"dose": 1, "rating": 2, "tds": 0}
+    assert asyncio.run(brewd.brew_wrapped("3m"))["validation"]["checked"] == 7
+
+
+def test_wrapped_rederives_stale_metrics_before_reporting(brewd):
+    import db
+    import sim
+    bid = brewd.save_brew(_ago(brewd, 1), sim.run_session("v60")[1])
+    with db.tx() as con:
+        con.execute("UPDATE brews SET detector_version = 1, metrics = NULL WHERE id = ?", (bid,))
+    w = asyncio.run(brewd.brew_wrapped("1y"))
+    assert w["validation"]["reprocessed"] == [bid] and w["brews"] == 1
+    assert asyncio.run(brewd.brew_wrapped("1y"))["validation"]["reprocessed"] == []
+
+
+def test_wrapped_on_an_empty_log(brewd):
+    w = asyncio.run(brewd.brew_wrapped("3m"))
+    assert w["brews"] == 0 and w["validation"] == {"checked": 0, "excluded": {}, "reprocessed": []}

@@ -13,6 +13,7 @@ import logging
 import os
 import statistics
 from datetime import datetime, timedelta, timezone
+from typing import Literal
 
 import uvicorn
 from mcp.server.mcpserver import MCPServer
@@ -26,6 +27,7 @@ import dialin
 import extraction as ex
 import phases as ph
 import retention
+import wrapped as wr
 from scale import Scale
 
 log = logging.getLogger("brewd")
@@ -617,6 +619,34 @@ async def suggest_dial_in(bean: str | None = None, recipe: str | None = None,
     out = dialin.suggest(rows, method or (rows[0].get("method") if rows else None))
     out["filter"] = {k: v for k, v in dict(bean=bean, recipe=recipe, method=method,
                                            days=days).items() if v is not None}
+    return out
+
+
+@mcp.tool()
+async def brew_wrapped(period: Literal["1m", "3m", "1y"] = "1m") -> dict:
+    """Brew Wrapped for the last month (1m), 3 months (3m) or year (1y): volume, streaks, habits,
+    favourite methods/recipes/beans/gear and the best-rated brew.
+
+    Brews are validated first. Ones whose metrics predate the current detector are re-derived
+    (listed under validation.reprocessed). Ones with no curve, nothing on the scale or uncleaned
+    spikes are left out and listed under validation.excluded — offer clean_brew for spikes.
+    `coverage` counts the brews carrying a dose, rating or TDS: say so when a figure rests on few."""
+    end = now()
+    window = ((end - timedelta(days=wr.PERIODS[period])).isoformat(), end.isoformat())
+    in_window = " WHERE b.started_at BETWEEN ? AND ?"
+    has_curve = " AND EXISTS (SELECT 1 FROM samples s WHERE s.brew_id = b.id)"
+    with db.tx() as con:
+        stale = [r["id"] for r in con.execute(
+            "SELECT id FROM brews b" + in_window + has_curve + " AND detector_version IS NOT ?",
+            (*window, ph.DETECTOR_VERSION))]
+    for i in stale:
+        reprocess(i)
+    with db.tx() as con:
+        curves = {r["id"] for r in con.execute("SELECT id FROM brews b" + in_window + has_curve, window)}
+        rows = [brew_out(db.row(r)) for r in con.execute(BREW_SELECT + in_window, window)]
+    out = {"period": period, "from_local": local(window[0]), "to_local": local(window[1]),
+           **wr.summarize(rows, curves)}
+    out["validation"]["reprocessed"] = stale
     return out
 
 

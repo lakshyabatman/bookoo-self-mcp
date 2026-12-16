@@ -66,6 +66,8 @@ Then try: *"what's my scale reading?"*
 - *"How did that brew go vs the recipe?"* · *"Last shot was 18 g in, sour, 3/5"*
 - *"Compare my last 5 Switch brews"* · *"Best-rated washed coffees this month and their grind"*
 - *"TDS was 1.38"* → extraction yield, with a verdict · *"What should I change next?"*
+- *"Show me my brew wrapped for the year"* (or last month / 3 months) — stale metrics are
+  re-derived and broken brews (no curve, empty scale, uncleaned spikes) are left out and named
 
 - *"Quieten the scale"* · *"Stop the scale sleeping while I prep"* (raises auto-off to 30 min)
 - *"I knocked the scale at 2:30 — clean that up"* · *"Delete that brew, it was a mistrigger"*
