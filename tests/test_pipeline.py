@@ -187,13 +187,17 @@ def test_wrapped_on_an_empty_log(brewd):
 
 def test_wrapped_judges_a_brew_by_its_whole_curve_not_its_last_samples():
     import wrapped as wr
-    lifted = {"id": 1, "final_weight_g": 0.0, "metrics": {"yield_g": 0.0}}    # cup off before stop
-    assert wr.problem(lifted, (38.0, 300), failed=set()) is None
-    assert wr.problem(lifted, (0.3, 0), failed=set()) == "nothing_brewed"
-    assert wr.problem(lifted, (40.0, 6), failed=set()) == "nothing_brewed"      # a knock, not a brew
+    shot = [min(38.0, i / 5) for i in range(300)] + [-250.0] * 50     # cup off before stop
+    assert wr.gain(shot) == 38.0
+    assert wr.gain([0.1] * 100) < wr.MIN_BREWED_G
+    assert wr.gain([0.1] * 50 + [40.0] * 6 + [0.1] * 50) < wr.MIN_BREWED_G      # a knock, not a brew
+    assert wr.gain([300.0] * 100) == 0                       # an untared brewer, nothing poured
+    lifted = {"id": 1, "final_weight_g": 0.0, "metrics": {"yield_g": -250.0}}
+    assert wr.problem(lifted, 38.0, failed=set()) is None
+    assert wr.problem(lifted, 0.3, failed=set()) == "nothing_brewed"
     assert wr.problem(lifted, None, failed=set()) == "no_curve"
-    assert wr.problem(lifted, (38.0, 300), failed={1}) == "reprocess_failed"
-    w = wr.summarize([{**lifted, "started_at": "2026-12-01T08:00:00+00:00"}], {1: (38.0, 300)}, set())
+    assert wr.problem(lifted, 38.0, failed={1}) == "reprocess_failed"
+    w = wr.summarize([{**lifted, "started_at": "2026-12-01T08:00:00+00:00"}], {1: 38.0}, set())
     assert w["brews"] == 1 and w["brewed_g"] == 38
 
 
@@ -256,9 +260,15 @@ def test_wrapped_counts_a_shot_by_its_peak_when_the_cup_was_lifted(brewd):
 def test_wrapped_ignores_a_knock_at_the_edge_of_a_shot(brewd):
     import phases as ph
     shot = _shot()
-    knocked = [[t, w + (400 if 29.2 <= t <= 29.6 else 0), f] for t, w, f in shot]
+    knocked = [[t, w + (400 if t >= 28.5 else 0), f] for t, w, f in shot]   # 1.5 s at the end
     assert ph.suspects(knocked) == []                         # too close to the end to flag
     bid = brewd.save_brew(_ago(brewd, 1), knocked)
     asyncio.run(brewd.annotate_brew(bid, method="espresso"))
     w = asyncio.run(brewd.brew_wrapped("1m"))
     assert w["brews"] == 1 and w["brewed_g"] == 36
+
+
+def test_wrapped_leaves_out_a_timer_run_with_an_untared_brewer(brewd):
+    bid = brewd.save_brew(_ago(brewd, 1), [[t / 10, 300.0, 0] for t in range(300)])
+    w = asyncio.run(brewd.brew_wrapped("1m"))
+    assert w["validation"]["excluded"] == {"nothing_brewed": [bid]}
