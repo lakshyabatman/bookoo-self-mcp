@@ -139,3 +139,23 @@ def test_aeropress_press_detected(brewd):
     assert m["press_start_s"] == pytest.approx(90, abs=1)
     assert m["press_s"] == pytest.approx(30, abs=2)
     assert m["press_peak_force_g"] > 50
+
+
+def _shot():
+    """30 s espresso: dripping from 6 s, 36 g in the cup by 26 s, held until the timer stops."""
+    return [[i / 10, max(0.0, min(36.0, (i / 10 - 6) * 1.8)), 1.8] for i in range(300)]
+
+
+def test_espresso_yield_survives_lifting_the_cup_before_the_timer_stops(brewd):
+    lifted = _shot() + [[30 + i / 10, -250.0, 0] for i in range(50)]   # cup tared on, then lifted
+    bid = brewd.save_brew("2026-12-01T10:00:00+00:00", lifted)
+    asyncio.run(brewd.annotate_brew(bid, method="espresso", dose_g=18))
+    b = asyncio.run(brewd.get_brew(bid, curve_points=0))
+    assert b["metrics"]["yield_g"] == 36 and b["final_weight_g"] == 36 and b["ratio"] == "1:2.00"
+
+
+def test_espresso_yield_ignores_a_knock_at_the_end(brewd):
+    import phases as ph
+    knocked = [[t, w + (400 if t >= 28.5 else 0), f] for t, w, f in _shot()]   # last 1.5 s
+    assert ph.suspects(knocked) == []                         # too close to the end to flag
+    assert ph.final_weight(knocked, "espresso") == 36
