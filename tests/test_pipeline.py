@@ -276,3 +276,15 @@ def test_wrapped_counts_a_shot_whose_cup_was_lifted_before_the_timer_stopped(bre
     bid = brewd.save_brew(_ago(brewd, 1), lifted)
     w = asyncio.run(brewd.brew_wrapped("1m"))
     assert w["brews"] == 1 and w["brewed_g"] == 36
+
+
+def test_what_happens_at_the_lift_is_not_a_knock_and_a_press_then_lift_keeps_its_press():
+    import phases as ph
+    import sim
+    squeezed = _shot()
+    squeezed[-1][1] = 45.0
+    assert ph.suspects(squeezed + [[30 + i / 10, -250.0, 0] for i in range(50)]) == []
+    press = [list(x) for x in sim.curve("aeropress")[:1250]]              # pressed, then lifted
+    fall = [[125.0, 200 - i * 40, 0] for i in range(1, 12)]              # smoothed, down to -240
+    assert ph.classify(press + fall) == "aeropress"
+    assert ph.analyze(press + fall, "aeropress")[1]["total_water_g"] == pytest.approx(200, abs=5)
