@@ -239,10 +239,26 @@ def test_wrapped_survives_a_brew_that_fails_to_rederive(brewd, monkeypatch):
     assert w["validation"]["reprocessed"] == [fine] and w["brews"] == 1
 
 
+def _shot():
+    """30 s espresso: dripping from 6 s, 36 g in the cup by 26 s, then held until the timer stops."""
+    return [[i / 10, max(0.0, min(36.0, (i / 10 - 6) * 1.8)), 1.8] for i in range(300)]
+
+
 def test_wrapped_counts_a_shot_by_its_peak_when_the_cup_was_lifted(brewd):
-    shot = [[i / 10, max(0.0, min(36.0, (i / 10 - 6) * 1.5)), 1.5] for i in range(300)]
+    shot = _shot()
     lifted = shot + [[30 + i / 10, -250.0, 0] for i in range(50)]   # cup off, scale tared with it on
     bid = brewd.save_brew(_ago(brewd, 1), lifted)
+    asyncio.run(brewd.annotate_brew(bid, method="espresso"))
+    w = asyncio.run(brewd.brew_wrapped("1m"))
+    assert w["brews"] == 1 and w["brewed_g"] == 36
+
+
+def test_wrapped_ignores_a_knock_at_the_edge_of_a_shot(brewd):
+    import phases as ph
+    shot = _shot()
+    knocked = [[t, w + (400 if 29.2 <= t <= 29.6 else 0), f] for t, w, f in shot]
+    assert ph.suspects(knocked) == []                         # too close to the end to flag
+    bid = brewd.save_brew(_ago(brewd, 1), knocked)
     asyncio.run(brewd.annotate_brew(bid, method="espresso"))
     w = asyncio.run(brewd.brew_wrapped("1m"))
     assert w["brews"] == 1 and w["brewed_g"] == 36

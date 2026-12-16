@@ -567,12 +567,16 @@ def _wrapped(period: str) -> dict:
         # rows without its curve. Excluded ranges are skipped, as _samples() does; a brew with
         # no samples has no row in curves.
         con.execute("BEGIN")
+        # peak is the weight the scale held for PEAK_HELD_SAMPLES, not the single heaviest
+        # sample, so a knock at an edge of the curve, where suspects() can't see, isn't counted
         curves = {r["id"]: (r["peak"], r["held"]) for r in con.execute(
-            "SELECT b.id, MAX(s.weight_g) AS peak, SUM(s.weight_g >= ?) AS held "
+            "SELECT id, MIN(CASE WHEN rk <= ? THEN w END) AS peak, SUM(w >= ?) AS held FROM ("
+            "SELECT b.id, s.weight_g AS w, "
+            "ROW_NUMBER() OVER (PARTITION BY b.id ORDER BY s.weight_g DESC) AS rk "
             "FROM brews b JOIN samples s ON s.brew_id = b.id" + in_window +
             " AND NOT EXISTS (SELECT 1 FROM json_each(b.params, '$.excluded_ranges') x "
-            "WHERE s.t_ms BETWEEN json_extract(x.value, '$.from_ms') AND json_extract(x.value, '$.to_ms')) "
-            "GROUP BY b.id", (wr.MIN_BREWED_G, *window))}
+            "WHERE s.t_ms BETWEEN json_extract(x.value, '$.from_ms') AND json_extract(x.value, '$.to_ms'))"
+            ") GROUP BY id", (wr.PEAK_HELD_SAMPLES, wr.MIN_BREWED_G, *window))}
         rows = [brew_out(db.row(r)) for r in con.execute(BREW_SELECT + in_window, window)]
     out = {"period": period, "from_local": local(window[0]), "to_local": local(window[1]),
            **wr.summarize(rows, curves, failed)}

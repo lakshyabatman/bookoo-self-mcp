@@ -8,13 +8,15 @@ from datetime import datetime, timedelta
 PERIODS = {"1m": 30, "3m": 90, "1y": 365}     # days
 MIN_BREWED_G = 5.0      # a timer tap on an empty scale lasts long enough to save, but isn't a brew
 MIN_HELD_SAMPLES = 20   # ~2 s at the scale's 10 Hz: a real brew holds weight, a knock doesn't
+PEAK_HELD_SAMPLES = 10  # the peak is the weight held for ~1 s, so a brief knock can't set it
 TOP_N = 3
 FAVOURITES = ("method", "recipe", "bean", "grinder", "brewer")
 
 
 def problem(b: dict, curve: tuple[float, int] | None, failed: set[int]) -> str | None:
     """Why a brew can't be trusted in a summary, or None if it can. curve is (peak_g, held):
-    the kept curve's heaviest sample and how many samples sat at MIN_BREWED_G or more.
+    the heaviest weight the kept curve held for PEAK_HELD_SAMPLES, and how many samples sat
+    at MIN_BREWED_G or more.
 
     Judged on the whole curve, not final_weight_g, which is read off the last few samples — a
     cup lifted before the timer stops would make a real brew look empty. And on held weight,
@@ -41,7 +43,7 @@ def _longest_streak(days: list) -> int:
 def _brewed(b: dict, peak: float) -> float:
     """Grams a brew put out. total_water_g nets out AeroPress press force, so it wins when set.
     Espresso yield_g is the max of the last few samples: lifting the cup before the timer stops
-    makes it ~0 or, with the cup tared on, a large negative. The curve peak can't go wrong that way."""
+    makes it ~0 or, with the cup tared on, a large negative. The held peak of the curve can't go wrong that way."""
     water = (b.get("metrics") or {}).get("total_water_g") or 0
     return water if water > 0 else peak
 
