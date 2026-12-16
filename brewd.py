@@ -22,7 +22,6 @@ from starlette.responses import JSONResponse
 
 import bookoo_proto as bk
 import db
-import dialin
 import extraction as ex
 import phases as ph
 import retention
@@ -224,8 +223,8 @@ mcp = MCPServer(
         "`extraction` on every brew and is the one number that says which way to move the grind. "
         "For a brewer sitting on the scale the beverage mass is estimated (water poured minus "
         "what the bed retains); if the user weighs the cup, pass beverage_g too and the estimate "
-        "is replaced. When asked what to change next, call suggest_dial_in narrowed to one bean "
-        "or recipe, and pass on its caveats — grind moves extraction, ratio moves strength."),
+        "is replaced. Extraction yield says which way to move the grind; strength (TDS) is a "
+        "ratio change, not a grind change — don't conflate them."),
 )
 
 
@@ -592,31 +591,6 @@ async def brew_stats(days: int = 30, method: str | None = None, recipe: str | No
     if rated_unmeasured:
         out["note"] = (f"{rated_unmeasured} of {len(rows)} brews have no TDS, so they contribute "
                        f"nothing to extraction yield — log tds to make these averages mean more")
-    return out
-
-
-@mcp.tool()
-async def suggest_dial_in(bean: str | None = None, recipe: str | None = None,
-                          method: str | None = None, days: int = 90, limit: int = 20) -> dict:
-    """What to change on the next brew, from what's already logged. Narrow it to one bean and/or
-    recipe — advice across different coffees is meaningless.
-
-    Returns ranked `suggestions`, each with the brews it came from and a confidence. Strongest
-    signal is measured extraction yield (needs `tds` on the brews); failing that it reads the
-    tasting-note vocabulary, the ratings against the grind, and the timings. `varied` lists what
-    else moved across those brews, and `caveat` appears when more than one thing changed, because
-    then it isn't a controlled comparison. `to_sharpen_this` says what to start recording.
-
-    Grind and ratio are kept separate on purpose: grind/time move extraction yield, ratio moves
-    strength. Report the suggestions as suggestions — nothing here is measured truth unless the
-    brews carry TDS."""
-    if method and method not in METHODS:
-        return {"error": f"method must be one of {METHODS}"}
-    since = (now() - timedelta(days=days)).isoformat()
-    rows = await list_brews(limit=limit, since=since, method=method, bean=bean, recipe=recipe)
-    out = dialin.suggest(rows, method or (rows[0].get("method") if rows else None))
-    out["filter"] = {k: v for k, v in dict(bean=bean, recipe=recipe, method=method,
-                                           days=days).items() if v is not None}
     return out
 
 

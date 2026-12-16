@@ -205,105 +205,6 @@ def test_weighed_beverage_replaces_the_retention_estimate(brewd):
     assert exact["ey_pct"] > est["ey_pct"]          # less water left behind than assumed
 
 
-# ------------------------------------------------------------------ dial-in advisor
-
-def _brew(i, **kw):
-    d = {"id": i, "started_local": "x", "method": "pourover", "dose_g": 15}
-    d.update(kw)
-    return d
-
-
-def test_dial_in_prefers_measured_ey_over_taste():
-    import dialin
-    # notes say bitter, but the refractometer says under-extracted — EY wins
-    rows = [_brew(i, grind_setting="7.2", tasting_notes="bitter and harsh",
-                  extraction={"ey_pct": 16.5, "ey_band": "under", "tds_pct": 1.3, "tds_band": "in"})
-            for i in (3, 2)]
-    out = dialin.suggest(rows, "pourover")
-    g = next(s for s in out["suggestions"] if s["change"] == "grind")
-    assert g["direction"] == "finer" and g["confidence"] == "high"
-    assert g["from"] == "7.2" and g["try"] == "7"
-    assert "EY 16.5%" in out["basis"][0]
-
-
-def test_dial_in_falls_back_to_tasting_notes():
-    import dialin
-    out = dialin.suggest([_brew(3, grind_setting="7.2", tasting_notes="sour, thin, lemony"),
-                          _brew(2, grind_setting="7.2", tasting_notes="sharp and watery")], "pourover")
-    g = next(s for s in out["suggestions"] if s["change"] == "grind")
-    assert g["direction"] == "finer" and g["confidence"] == "medium"
-    assert "no TDS logged" in g["why"]
-    assert any("refractometer" in m for m in out["to_sharpen_this"])
-
-
-def test_dial_in_says_nothing_when_ey_is_on_target():
-    import dialin
-    rows = [_brew(i, grind_setting="7.2",
-                  extraction={"ey_pct": 20.1, "ey_band": "in", "tds_pct": 1.3, "tds_band": "in"})
-            for i in (3, 2)]
-    assert dialin.suggest(rows, "pourover")["suggestions"][0]["change"] == "nothing"
-
-
-def test_strength_is_a_ratio_change_never_a_grind_change():
-    import dialin
-    rows = [_brew(i, grind_setting="7.2",
-                  extraction={"ey_pct": 20.0, "ey_band": "in", "tds_pct": 1.05, "tds_band": "under"})
-            for i in (3, 2)]
-    out = dialin.suggest(rows, "pourover")
-    ratio = next(s for s in out["suggestions"] if s["change"] == "ratio")
-    assert ratio["direction"] == "less water" and "not extraction" in ratio["why"]
-    assert not any(s["change"] == "grind" for s in out["suggestions"])
-
-
-def test_dial_in_uses_the_users_own_grind_step():
-    import dialin
-    rows = [_brew(3, grind_setting="7.5", extraction={"ey_pct": 16.0, "ey_band": "under",
-                                                      "tds_pct": 1.3, "tds_band": "in"}),
-            _brew(2, grind_setting="8.0")]
-    g = next(s for s in dialin.suggest(rows, "pourover")["suggestions"] if s["change"] == "grind")
-    assert g["step"] == 0.5 and g["try"] == "7"          # 0.5 is the move they actually make
-    assert dialin.taste_signal(None) == 0
-    assert dialin._num("18 clicks") == 18 and dialin._num("coarse") is None
-
-
-def test_dial_in_flags_an_uncontrolled_comparison():
-    import dialin
-    rows = [_brew(3, grind_setting="7.0", dose_g=15, water_temp_c=94,
-                  tasting_notes="sour", ratio="1:16.67"),
-            _brew(2, grind_setting="8.0", dose_g=18, water_temp_c=90,
-                  tasting_notes="sour", ratio="1:14.00")]
-    out = dialin.suggest(rows, "pourover")
-    assert set(out["varied"]) == {"grind", "dose_g", "temp_c", "ratio"}
-    assert "controlled comparison" in out["caveat"]
-
-
-def test_dial_in_resolves_conflicting_signals():
-    import dialin
-    # a 19 s shot is a high-confidence "finer"; the notes say bitter, i.e. "coarser"
-    rows = [_brew(i, method="espresso", grind_setting="3.0", tasting_notes="bitter, harsh",
-                  metrics={"shot_time_s": 19.0}) for i in (3, 2)]
-    out = dialin.suggest(rows, "espresso")
-    grinds = [s for s in out["suggestions"] if s["change"] == "grind"]
-    assert len(grinds) == 1 and grinds[0]["direction"] == "finer"
-    assert "signals disagree" in out["conflict"]
-
-
-def test_dial_in_on_an_empty_log():
-    import dialin
-    assert dialin.suggest([])["n_brews"] == 0
-
-
-def test_suggest_dial_in_end_to_end(brewd):
-    import sim
-    asyncio.run(brewd.arm_brew(method="pourover", bean="Kenya", grind_setting="7.2", dose_g=15))
-    bid = brewd.save_brew("2026-12-04T08:00:00+00:00", sim.run_session("v60")[1])
-    asyncio.run(brewd.annotate_brew(bid, tds=1.05, rating=2, tasting_notes="sour and thin"))
-    out = asyncio.run(brewd.suggest_dial_in(bean="Kenya"))
-    assert out["n_brews"] == 1 and out["filter"] == {"bean": "Kenya", "days": 90}
-    assert next(s for s in out["suggestions"] if s["change"] == "grind")["direction"] == "finer"
-    assert "error" in asyncio.run(brewd.suggest_dial_in(method="cold brew"))
-
-
 # ------------------------------------------------------------------ espresso flow stability
 
 def test_flow_stability_separates_a_clean_shot_from_a_channelling_one():
@@ -384,18 +285,6 @@ def test_migration_adds_beverage_g_to_an_existing_db(tmp_path, monkeypatch):
     db.init()
     assert "beverage_g" in {r["name"] for r in db.connect().execute("PRAGMA table_info(brews)")}
     db.init()                                   # idempotent
-
-
-def test_a_normal_v60_is_not_told_to_change_anything(brewd):
-    """Regression: drawdown as recorded is mostly "when did you press stop", so a textbook cone
-    brew must not be read as a choked bed. A rule that fires on every V60 is worse than none."""
-    import sim
-    asyncio.run(brewd.arm_brew(method="pourover", bean="Kenya", grind_setting="7.2", dose_g=15))
-    bid = brewd.save_brew("2026-12-06T08:00:00+00:00", sim.run_session("v60")[1])
-    asyncio.run(brewd.annotate_brew(bid, tds=1.38, rating=4, tasting_notes="sweet, balanced"))
-    out = asyncio.run(brewd.suggest_dial_in(bean="Kenya"))
-    assert out["recent"][0]["drawdown_s"] > 60                  # a long tail, and that's fine
-    assert [s["change"] for s in out["suggestions"]] == ["nothing"]
 
 
 # ------------------------------------------------------------------ retention sweep
