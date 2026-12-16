@@ -23,7 +23,8 @@ SPIKE_WINDOW_S = 1.5   # half-width of the rolling median window
 SPIKE_MAD = 4.0        # flag |w - median| > this many MADs ...
 SPIKE_MIN_G = 3.0      # ... and at least this many grams, so scale noise never qualifies
 SPIKE_MAX_S = 2.0      # longer excursions are real brewing (e.g. an AeroPress press), not a knock
-LIFT_G = 1.0           # back within this of the starting weight for good = the cup was lifted
+LIFT_G = 1.0           # the least a brew must add to the starting weight
+LIFT_FRAC = 0.2        # back below this share of the brew's weight for good = the cup was lifted
 FINAL_SAMPLES = 5      # the final weight is the median of the last 0.5 s at 10 Hz
 
 
@@ -146,22 +147,28 @@ def suspects(s: list[Sample]) -> list[dict]:
 def before_lift(s: list[Sample]) -> list[Sample]:
     """The curve up to the cup (or brewer) being lifted off before the timer stopped.
 
-    Lifting it takes the scale back to its starting weight, or below when the cup was tared on.
-    Left in, that drop reads as a ~0 g or -250 g yield, and as a press to classify(). The lift is
-    the first sample at that level after which most of the curve stays there, so a drip or the
-    cup set down for a moment doesn't undo it. A press only falls back to the liquid's weight."""
+    Lifting it takes the scale back near its starting weight (drips from the portafilter may
+    land there), or below when the cup was tared on. Left in, that drop reads as a ~0 g or
+    -250 g yield, and as a press to classify(). The lift is the first sample that low after which
+    most of the curve stays there, so a drip or the cup set down for a moment doesn't undo it.
+    A press only falls back to the liquid's weight, so it is never cut."""
     if not s:
         return s
-    floor = s[0][1] + LIFT_G
-    low = [w <= floor for _, w, _ in s]
-    first_high = next((i for i, x in enumerate(low) if not x), None)
-    if first_high is None:                  # nothing ever went on the scale
+    start = s[0][1]
+    on = [w - start for _, w, _ in s if w > start + LIFT_G]
+    if not on:                              # nothing ever went on the scale
         return s
+    floor = start + max(LIFT_G, LIFT_FRAC * statistics.median(on))
+    low = [w <= floor for _, w, _ in s]
+    first_high = next((i for i, x in enumerate(low) if not x), len(s))
     cut, lows = len(s), 0                   # lows: low samples in s[i:]
     for i in range(len(s) - 1, first_high, -1):
         lows += low[i]
         if low[i] and 2 * lows >= len(s) - i:
             cut = i
+    if cut < len(s):                        # drop the cup on its way up, if the scale smooths it
+        while cut > first_high + 1 and floor < s[cut - 1][1] < s[cut - 2][1]:
+            cut -= 1
     return s[:cut]
 
 

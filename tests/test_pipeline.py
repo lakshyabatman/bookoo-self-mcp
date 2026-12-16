@@ -174,3 +174,12 @@ def test_a_drip_after_the_lift_or_a_squeeze_on_the_cup_does_not_move_the_yield()
     squeezed[-1][1] = 45.0                                   # gripping the cup to lift it
     assert ph.final_weight(_shot() + tail) == 36 and ph.classify(_shot() + tail) == "espresso"
     assert ph.final_weight(squeezed + tail) == 36
+
+
+def test_a_smoothed_lift_and_drips_after_it_do_not_move_the_yield():
+    import phases as ph
+    lift = [[30.0, w, 0] for w in (25.0, 12.0, 4.0)]           # the scale smoothing the lift
+    smoothed = _shot() + lift + [[30 + i / 10, 0.3, 0] for i in range(30)]
+    assert ph.final_weight(smoothed) == 36
+    drips = _shot() + [[30 + i / 10, 1.5 + i * 0.03, 0] for i in range(50)]   # 1.5 -> 3 g on the platform
+    assert ph.final_weight(drips) == 36 and ph.classify(drips) == "espresso"
