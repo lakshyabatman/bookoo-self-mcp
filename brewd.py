@@ -13,6 +13,7 @@ import logging
 import os
 import statistics
 from datetime import datetime, timedelta, timezone
+from typing import Literal
 
 import uvicorn
 from mcp.server.mcpserver import MCPServer
@@ -23,6 +24,7 @@ from starlette.responses import JSONResponse
 import bookoo_proto as bk
 import db
 import phases as ph
+import wrapped as wr
 from scale import Scale
 
 log = logging.getLogger("brewd")
@@ -542,6 +544,53 @@ async def brew_stats(days: int = 30, method: str | None = None, recipe: str | No
             "top_rated": [{k: r.get(k) for k in ("id", "started_local", "method", "recipe", "bean",
                                                    "water", "grind_setting", "rating", "ratio", "tasting_notes")}
                           for r in top]}
+
+
+def _rederive(ids: list[int]) -> list[int]:
+    """Re-derive each brew; return the ids that failed. One bad curve must not sink the rest."""
+    failed = []
+    for i in ids:
+        try:
+            reprocess(i)
+        except Exception:  # noqa: BLE001
+            log.exception("re-deriving brew %s failed", i)
+            failed.append(i)
+    return failed
+
+
+@mcp.tool()
+async def brew_wrapped(period: Literal["1m", "3m", "1y"] = "1m") -> dict:
+    """Brew Wrapped for the last month (1m), 3 months (3m) or year (1y): volume, streaks, habits,
+    favourite methods/recipes/beans/gear and the best-rated brew.
+
+    Brews are validated first. Ones whose metrics predate the current detector are re-derived
+    (listed under validation.reprocessed). Ones that fail to re-derive, or have no curve, nothing
+    on the scale or uncleaned spikes, are left out and listed under validation.excluded — offer
+    clean_brew for spikes. `coverage` counts the brews carrying a dose, rating or TDS: say so
+    when a figure rests on few."""
+    end = now()
+    window = ((end - timedelta(days=wr.PERIODS[period])).isoformat(), end.isoformat())
+    in_window = " WHERE b.started_at BETWEEN ? AND ?"
+    with db.tx() as con:
+        stale = [r["id"] for r in con.execute(
+            "SELECT id FROM brews b" + in_window + " AND detector_version IS NOT ? "
+            "AND EXISTS (SELECT 1 FROM samples s WHERE s.brew_id = b.id)", (*window, ph.DETECTOR_VERSION))]
+    # off the event loop: after a detector bump this is a year of curves, and the loop also
+    # carries the live BLE stream
+    failed = set(await asyncio.to_thread(_rederive, stale))
+    with db.tx() as con:
+        # peak of the kept curve (user-excluded ranges skipped, as _samples() does); a brew
+        # with no samples has no row here
+        peaks = {r["id"]: r["peak"] for r in con.execute(
+            "SELECT b.id, MAX(s.weight_g) AS peak FROM brews b JOIN samples s ON s.brew_id = b.id"
+            + in_window + " AND NOT EXISTS (SELECT 1 FROM json_each(b.params, '$.excluded_ranges') x "
+            "WHERE s.t_ms BETWEEN json_extract(x.value, '$.from_ms') AND json_extract(x.value, '$.to_ms')) "
+            "GROUP BY b.id", window)}
+        rows = [brew_out(db.row(r)) for r in con.execute(BREW_SELECT + in_window, window)]
+    out = {"period": period, "from_local": local(window[0]), "to_local": local(window[1]),
+           **wr.summarize(rows, peaks, failed)}
+    out["validation"]["reprocessed"] = [i for i in stale if i not in failed]
+    return out
 
 
 @mcp.custom_route("/health", methods=["GET"])
