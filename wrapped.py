@@ -38,6 +38,14 @@ def _longest_streak(days: list) -> int:
     return best
 
 
+def _brewed(b: dict, peak: float) -> float:
+    """Grams a brew put out. total_water_g nets out AeroPress press force, so it wins when set.
+    Espresso yield_g is the max of the last few samples: lifting the cup before the timer stops
+    makes it ~0 or, with the cup tared on, a large negative. The curve peak can't go wrong that way."""
+    water = (b.get("metrics") or {}).get("total_water_g") or 0
+    return water if water > 0 else peak
+
+
 def summarize(rows: list[dict], curves: dict[int, tuple[float, int]], failed: set[int]) -> dict:
     """rows are brew_out() dicts; curves maps brew id -> (peak_g, held) for brews with samples;
     failed holds stale brews that could not be re-derived."""
@@ -56,9 +64,7 @@ def summarize(rows: list[dict], curves: dict[int, tuple[float, int]], failed: se
     days = sorted({w.date() for w in when})
     doses = [b["dose_g"] for b in good if b.get("dose_g")]
     ratings = [b["rating"] for b in good if b.get("rating")]
-    # the derived figure (it nets out AeroPress press force), else the peak when that reads 0
-    brewed = [(m := b.get("metrics") or {}).get("total_water_g") or m.get("yield_g") or curves[b["id"]][0]
-              for b in good]
+    brewed = [_brewed(b, curves[b["id"]][0]) for b in good]
     out.update(
         brew_days=len(days),
         longest_streak_days=_longest_streak(days),

@@ -237,3 +237,12 @@ def test_wrapped_survives_a_brew_that_fails_to_rederive(brewd, monkeypatch):
     w = asyncio.run(brewd.brew_wrapped("1m"))
     assert w["validation"]["excluded"] == {"reprocess_failed": [bad]}
     assert w["validation"]["reprocessed"] == [fine] and w["brews"] == 1
+
+
+def test_wrapped_counts_a_shot_by_its_peak_when_the_cup_was_lifted(brewd):
+    shot = [[i / 10, max(0.0, min(36.0, (i / 10 - 6) * 1.5)), 1.5] for i in range(300)]
+    lifted = shot + [[30 + i / 10, -250.0, 0] for i in range(50)]   # cup off, scale tared with it on
+    bid = brewd.save_brew(_ago(brewd, 1), lifted)
+    asyncio.run(brewd.annotate_brew(bid, method="espresso"))
+    w = asyncio.run(brewd.brew_wrapped("1m"))
+    assert w["brews"] == 1 and w["brewed_g"] == 36
