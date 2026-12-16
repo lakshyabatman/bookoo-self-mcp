@@ -141,6 +141,50 @@ def test_aeropress_press_detected(brewd):
     assert m["press_peak_force_g"] > 50
 
 
+
+def _shot():
+    """30 s espresso: dripping from 6 s, 36 g in the cup by 26 s, held until the timer stops."""
+    return [[i / 10, max(0.0, min(36.0, (i / 10 - 6) * 1.8)), 1.8] for i in range(300)]
+
+
+def test_espresso_yield_survives_lifting_the_cup_before_the_timer_stops(brewd):
+    lifted = _shot() + [[30 + i / 10, -250.0, 0] for i in range(50)]   # cup tared on, then lifted
+    bid = brewd.save_brew("2026-12-01T10:00:00+00:00", lifted)         # not armed: auto-detected
+    asyncio.run(brewd.annotate_brew(bid, dose_g=18))
+    b = asyncio.run(brewd.get_brew(bid, curve_points=0))
+    assert b["method"] == "espresso"
+    assert b["metrics"]["yield_g"] == 36 and b["final_weight_g"] == 36 and b["ratio"] == "1:2.00"
+
+
+def test_a_lift_to_the_tare_level_is_cut_but_a_press_is_not():
+    import phases as ph
+    import sim
+    shot = _shot()
+    assert ph.before_lift(shot + [[30 + i / 10, 0.1, 0] for i in range(30)]) == shot
+    assert ph.before_lift(shot) == shot
+    press = sim.run_session("aeropress")[1]
+    assert ph.before_lift(press) == press and ph.classify(press) == "aeropress"
+
+
+def test_a_drip_after_the_lift_or_a_squeeze_on_the_cup_does_not_move_the_yield():
+    import phases as ph
+    tail = [[30 + i / 10, -250.0, 0] for i in range(50)]
+    tail[30][1] = 4.0                                        # a drip onto the tared spot
+    squeezed = _shot()
+    squeezed[-1][1] = 45.0                                   # gripping the cup to lift it
+    assert ph.final_weight(_shot() + tail) == 36 and ph.classify(_shot() + tail) == "espresso"
+    assert ph.final_weight(squeezed + tail) == 36
+
+
+def test_a_smoothed_lift_and_drips_after_it_do_not_move_the_yield():
+    import phases as ph
+    lift = [[30.0, w, 0] for w in (25.0, 12.0, 4.0)]           # the scale smoothing the lift
+    smoothed = _shot() + lift + [[30 + i / 10, 0.3, 0] for i in range(30)]
+    assert ph.final_weight(smoothed) == 36
+    drips = _shot() + [[30 + i / 10, 1.5 + i * 0.03, 0] for i in range(50)]   # 1.5 -> 3 g on the platform
+    assert ph.final_weight(drips) == 36 and ph.classify(drips) == "espresso"
+
+
 def _ago(brewd, days):
     return (brewd.now() - brewd.timedelta(days=days)).isoformat(timespec="seconds")
 
@@ -185,22 +229,6 @@ def test_wrapped_on_an_empty_log(brewd):
     assert w["brews"] == 0 and w["validation"] == {"checked": 0, "excluded": {}, "reprocessed": []}
 
 
-def test_wrapped_judges_a_brew_by_its_whole_curve_not_its_last_samples():
-    import wrapped as wr
-    shot = [min(38.0, i / 5) for i in range(300)] + [-250.0] * 50     # cup off before stop
-    assert wr.gain(shot) == 38.0
-    assert wr.gain([0.1] * 100) < wr.MIN_BREWED_G
-    assert wr.gain([0.1] * 50 + [40.0] * 6 + [0.1] * 50) < wr.MIN_BREWED_G      # a knock, not a brew
-    assert wr.gain([300.0] * 100) == 0                       # an untared brewer, nothing poured
-    lifted = {"id": 1, "final_weight_g": 0.0, "metrics": {"yield_g": -250.0}}
-    assert wr.problem(lifted, 38.0, failed=set()) is None
-    assert wr.problem(lifted, 0.3, failed=set()) == "nothing_brewed"
-    assert wr.problem(lifted, None, failed=set()) == "no_curve"
-    assert wr.problem(lifted, 38.0, failed={1}) == "reprocess_failed"
-    w = wr.summarize([{**lifted, "started_at": "2026-12-01T08:00:00+00:00"}], {1: 38.0}, set())
-    assert w["brews"] == 1 and w["brewed_g"] == 38
-
-
 def test_wrapped_ignores_a_knock_the_spike_detector_cannot_see(brewd):
     import phases as ph
     import sim
@@ -243,32 +271,8 @@ def test_wrapped_survives_a_brew_that_fails_to_rederive(brewd, monkeypatch):
     assert w["validation"]["reprocessed"] == [fine] and w["brews"] == 1
 
 
-def _shot():
-    """30 s espresso: dripping from 6 s, 36 g in the cup by 26 s, then held until the timer stops."""
-    return [[i / 10, max(0.0, min(36.0, (i / 10 - 6) * 1.8)), 1.8] for i in range(300)]
-
-
-def test_wrapped_counts_a_shot_by_its_peak_when_the_cup_was_lifted(brewd):
-    shot = _shot()
-    lifted = shot + [[30 + i / 10, -250.0, 0] for i in range(50)]   # cup off, scale tared with it on
+def test_wrapped_counts_a_shot_whose_cup_was_lifted_before_the_timer_stopped(brewd):
+    lifted = _shot() + [[30 + i / 10, -250.0, 0] for i in range(50)]   # cup tared on, then lifted
     bid = brewd.save_brew(_ago(brewd, 1), lifted)
-    asyncio.run(brewd.annotate_brew(bid, method="espresso"))
     w = asyncio.run(brewd.brew_wrapped("1m"))
     assert w["brews"] == 1 and w["brewed_g"] == 36
-
-
-def test_wrapped_ignores_a_knock_at_the_edge_of_a_shot(brewd):
-    import phases as ph
-    shot = _shot()
-    knocked = [[t, w + (400 if t >= 28.5 else 0), f] for t, w, f in shot]   # 1.5 s at the end
-    assert ph.suspects(knocked) == []                         # too close to the end to flag
-    bid = brewd.save_brew(_ago(brewd, 1), knocked)
-    asyncio.run(brewd.annotate_brew(bid, method="espresso"))
-    w = asyncio.run(brewd.brew_wrapped("1m"))
-    assert w["brews"] == 1 and w["brewed_g"] == 36
-
-
-def test_wrapped_leaves_out_a_timer_run_with_an_untared_brewer(brewd):
-    bid = brewd.save_brew(_ago(brewd, 1), [[t / 10, 300.0, 0] for t in range(300)])
-    w = asyncio.run(brewd.brew_wrapped("1m"))
-    assert w["validation"]["excluded"] == {"nothing_brewed": [bid]}

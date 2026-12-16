@@ -75,7 +75,7 @@ def _store_derived(con, brew_id: int, samples: list, method: str, recipe: dict |
                 "duration_s = ?, final_weight_g = ? WHERE id = ?",
                 (json.dumps(metrics), json.dumps(adh) if adh else None, ph.DETECTOR_VERSION,
                  samples[-1][0] if samples else None,
-                 round(max(w for _, w, _ in samples[-20:]), 1) if samples else None, brew_id))
+                 ph.final_weight(samples) if samples else None, brew_id))
     return metrics
 
 
@@ -98,7 +98,7 @@ def save_brew(started_at: str, samples: list) -> int:
             "final_weight_g, params, " + ", ".join(cols) + ") VALUES (?,?,?,?,?,?,?," +
             ",".join("?" * len(cols)) + ")",
             (started_at, method, source, recipe["id"] if recipe else None,
-             samples[-1][0], round(max(w for _, w, _ in samples[-20:]), 1),
+             samples[-1][0], ph.final_weight(samples),
              json.dumps(p) if (p := {k: v for k, v in ctx.items() if k not in CONTEXT_KEYS}) else None,
              *cols.values()))
         brew_id = cur.lastrowid
@@ -563,14 +563,19 @@ def _wrapped(period: str) -> dict:
             log.exception("re-deriving brew %s failed", i)
             failed.add(i)
     with db.tx() as con:
-        # one read transaction, so each row is judged on the curve saved with it. _samples()
-        # drops excluded ranges; a brew with none kept has no gain.
+        # one read transaction: a brew saved between these two SELECTs must not show up in
+        # rows without its curve. Excluded ranges are skipped, as _samples() does; a brew with
+        # no samples has no row in held.
         con.execute("BEGIN")
+        held = {r["id"]: r["held"] for r in con.execute(
+            "SELECT b.id, SUM(s.weight_g >= ?) AS held "
+            "FROM brews b JOIN samples s ON s.brew_id = b.id" + in_window +
+            " AND NOT EXISTS (SELECT 1 FROM json_each(b.params, '$.excluded_ranges') x "
+            "WHERE s.t_ms BETWEEN json_extract(x.value, '$.from_ms') AND json_extract(x.value, '$.to_ms')) "
+            "GROUP BY b.id", (wr.MIN_BREWED_G, *window))}
         rows = [brew_out(db.row(r)) for r in con.execute(BREW_SELECT + in_window, window)]
-        gains = {b["id"]: wr.gain([w for _, w, _ in s])
-                 for b in rows if (s := _samples(con, b["id"], b))}
     out = {"period": period, "from_local": local(window[0]), "to_local": local(window[1]),
-           **wr.summarize(rows, gains, failed)}
+           **wr.summarize(rows, held, failed)}
     out["validation"]["reprocessed"] = [i for i in stale if i not in failed]
     return out
 
