@@ -43,7 +43,7 @@ def _longest_streak(days: list) -> int:
 def _brewed(b: dict, peak: float) -> float:
     """Grams a brew put out. total_water_g nets out AeroPress press force, so it wins when set.
     Espresso yield_g is the max of the last few samples: lifting the cup before the timer stops
-    makes it ~0 or, with the cup tared on, a large negative. The held peak of the curve can't go wrong that way."""
+    makes it ~0 or, with the cup tared on, a large negative. The curve's held peak can't."""
     water = (b.get("metrics") or {}).get("total_water_g") or 0
     return water if water > 0 else peak
 
