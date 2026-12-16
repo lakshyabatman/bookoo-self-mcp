@@ -11,11 +11,15 @@ TOP_N = 3
 FAVOURITES = ("method", "recipe", "bean", "grinder", "brewer")
 
 
-def problem(b: dict, has_curve: bool) -> str | None:
-    """Why a brew can't be trusted in a summary, or None if it can."""
-    if not has_curve:
+def problem(b: dict, peak_g: float | None, failed: set[int]) -> str | None:
+    """Why a brew can't be trusted in a summary, or None if it can. peak_g is the curve's
+    heaviest kept sample, not final_weight_g: that is read off the last few samples, so a cup
+    lifted before the timer stops would make a real brew look empty."""
+    if b["id"] in failed:
+        return "reprocess_failed"           # its metrics are still the stale ones
+    if peak_g is None:
         return "no_curve"
-    if (b.get("final_weight_g") or 0) < MIN_BREWED_G:
+    if peak_g < MIN_BREWED_G:
         return "nothing_brewed"
     if (b.get("metrics") or {}).get("suspect_spikes"):
         return "unresolved_spikes"
@@ -30,12 +34,13 @@ def _longest_streak(days: list) -> int:
     return best
 
 
-def summarize(rows: list[dict], with_curve: set[int]) -> dict:
-    """rows are brew_out() dicts; with_curve holds the ids that have stored samples."""
+def summarize(rows: list[dict], peaks: dict[int, float], failed: set[int]) -> dict:
+    """rows are brew_out() dicts; peaks maps brew id -> peak weight for brews with a curve;
+    failed holds stale brews that could not be re-derived."""
     excluded: dict[str, list[int]] = {}
     good = []
     for b in rows:
-        if why := problem(b, b["id"] in with_curve):
+        if why := problem(b, peaks.get(b["id"]), failed):
             excluded.setdefault(why, []).append(b["id"])
         else:
             good.append(b)
@@ -47,18 +52,24 @@ def summarize(rows: list[dict], with_curve: set[int]) -> dict:
     days = sorted({w.date() for w in when})
     doses = [b["dose_g"] for b in good if b.get("dose_g")]
     ratings = [b["rating"] for b in good if b.get("rating")]
-    eys = [b["extraction"]["ey_pct"] for b in good if (b.get("extraction") or {}).get("ey_pct")]
+    # a TDS outside the method's sane range is almost always a unit slip; one would swamp the mean
+    eys = [e["ey_pct"] for b in good
+           if (e := b.get("extraction") or {}).get("ey_pct") and "tds_warning" not in e]
+    # the derived figure (it nets out AeroPress press force), else the peak when that reads 0
+    brewed = [(m := b.get("metrics") or {}).get("total_water_g") or m.get("yield_g") or peaks[b["id"]]
+              for b in good]
     out.update(
         brew_days=len(days),
         longest_streak_days=_longest_streak(days),
         busiest_weekday=Counter(w.strftime("%A") for w in when).most_common(1)[0][0],
         usual_hour=f"{Counter(w.hour for w in when).most_common(1)[0][0]:02d}:00",
         minutes_brewing=round(sum(b.get("duration_s") or 0 for b in good) / 60),
-        brewed_g=round(sum(b["final_weight_g"] for b in good)),
+        brewed_g=round(sum(brewed)),
         favourites={k: c.most_common(TOP_N) for k in FAVOURITES
                     if (c := Counter(b[k] for b in good if b.get(k)))},
         # so a figure is never presented as covering more brews than it does
-        coverage={"dose": len(doses), "rating": len(ratings), "tds": len(eys)},
+        coverage={"dose": len(doses), "rating": len(ratings),
+                  "tds": sum(bool(b.get("tds")) for b in good), "ey": len(eys)},
     )
     if doses:
         out["coffee_g"] = round(sum(doses))

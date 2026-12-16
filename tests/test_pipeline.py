@@ -581,7 +581,7 @@ def test_wrapped_counts_only_validated_brews_in_the_window(brewd):
     assert w["brews"] == 3 and w["longest_streak_days"] == 3
     assert w["favourites"]["bean"] == [("Kiambu", 2)]
     assert w["best_brew"]["id"] == good[1] and w["avg_rating"] == 4.5
-    assert w["coffee_g"] == 15 and w["coverage"] == {"dose": 1, "rating": 2, "tds": 0}
+    assert w["coffee_g"] == 15 and w["coverage"] == {"dose": 1, "rating": 2, "tds": 0, "ey": 0}
     assert asyncio.run(brewd.brew_wrapped("3m"))["validation"]["checked"] == 7
 
 
@@ -599,3 +599,50 @@ def test_wrapped_rederives_stale_metrics_before_reporting(brewd):
 def test_wrapped_on_an_empty_log(brewd):
     w = asyncio.run(brewd.brew_wrapped("3m"))
     assert w["brews"] == 0 and w["validation"] == {"checked": 0, "excluded": {}, "reprocessed": []}
+
+
+def test_wrapped_judges_a_brew_by_its_peak_not_its_last_samples():
+    import wrapped as wr
+    lifted = {"id": 1, "final_weight_g": 0.0, "metrics": {"yield_g": 0.0}}    # cup off before stop
+    assert wr.problem(lifted, peak_g=38.0, failed=set()) is None
+    assert wr.problem(lifted, peak_g=0.3, failed=set()) == "nothing_brewed"
+    assert wr.problem(lifted, peak_g=None, failed=set()) == "no_curve"
+    assert wr.problem(lifted, peak_g=38.0, failed={1}) == "reprocess_failed"
+    w = wr.summarize([{**lifted, "started_at": "2026-12-01T08:00:00+00:00"}], {1: 38.0}, set())
+    assert w["brews"] == 1 and w["brewed_g"] == 38
+
+
+def test_wrapped_peak_ignores_a_cleaned_spike_on_an_empty_scale(brewd):
+    import sim
+    tap = sim.with_spike([[t / 10, 0.1, 0] for t in range(100)], 5)
+    bid = brewd.save_brew(_ago(brewd, 1), tap)
+    asyncio.run(brewd.clean_brew(bid, auto=True))
+    assert asyncio.run(brewd.brew_wrapped("1m"))["validation"]["excluded"] == {"nothing_brewed": [bid]}
+
+
+def test_wrapped_ey_skips_implausible_tds_and_coverage_counts_raw_tds(brewd):
+    import sim
+    v60 = sim.run_session("v60")[1]
+    ok, typo, no_dose = (brewd.save_brew(_ago(brewd, d), v60) for d in (1, 2, 3))
+    asyncio.run(brewd.annotate_brew(ok, dose_g=15, tds=1.38))
+    asyncio.run(brewd.annotate_brew(typo, dose_g=15, tds=138))          # meant 1.38
+    asyncio.run(brewd.annotate_brew(no_dose, tds=1.4))                  # no dose -> no EY
+    w = asyncio.run(brewd.brew_wrapped("1m"))
+    ey = asyncio.run(brewd.get_brew(ok, curve_points=0))["extraction"]["ey_pct"]
+    assert w["avg_ey_pct"] == ey
+    assert w["coverage"]["tds"] == 3 and w["coverage"]["ey"] == 1
+
+
+def test_wrapped_survives_a_brew_that_fails_to_rederive(brewd, monkeypatch):
+    import db
+    import sim
+    v60 = sim.run_session("v60")[1]
+    bad, fine = brewd.save_brew(_ago(brewd, 1), v60), brewd.save_brew(_ago(brewd, 2), v60)
+    with db.tx() as con:
+        con.execute("UPDATE brews SET detector_version = 1")
+    real = brewd.reprocess
+    monkeypatch.setattr(brewd, "reprocess", lambda i=None: (_ for _ in ()).throw(ValueError("bad curve"))
+                        if i == bad else real(i))
+    w = asyncio.run(brewd.brew_wrapped("1m"))
+    assert w["validation"]["excluded"] == {"reprocess_failed": [bad]}
+    assert w["validation"]["reprocessed"] == [fine] and w["brews"] == 1
