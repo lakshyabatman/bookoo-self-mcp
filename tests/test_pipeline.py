@@ -139,3 +139,59 @@ def test_aeropress_press_detected(brewd):
     assert m["press_start_s"] == pytest.approx(90, abs=1)
     assert m["press_s"] == pytest.approx(30, abs=2)
     assert m["press_peak_force_g"] > 50
+
+
+
+def _shot():
+    """30 s espresso: dripping from 6 s, 36 g in the cup by 26 s, held until the timer stops."""
+    return [[i / 10, max(0.0, min(36.0, (i / 10 - 6) * 1.8)), 1.8] for i in range(300)]
+
+
+def test_espresso_yield_survives_lifting_the_cup_before_the_timer_stops(brewd):
+    lifted = _shot() + [[30 + i / 10, -250.0, 0] for i in range(50)]   # cup tared on, then lifted
+    bid = brewd.save_brew("2026-12-01T10:00:00+00:00", lifted)         # not armed: auto-detected
+    asyncio.run(brewd.annotate_brew(bid, dose_g=18))
+    b = asyncio.run(brewd.get_brew(bid, curve_points=0))
+    assert b["method"] == "espresso"
+    assert b["metrics"]["yield_g"] == 36 and b["final_weight_g"] == 36 and b["ratio"] == "1:2.00"
+
+
+def test_a_lift_to_the_tare_level_is_cut_but_a_press_is_not():
+    import phases as ph
+    import sim
+    shot = _shot()
+    assert ph.before_lift(shot + [[30 + i / 10, 0.1, 0] for i in range(30)]) == shot
+    assert ph.before_lift(shot) == shot
+    press = sim.run_session("aeropress")[1]
+    assert ph.before_lift(press) == press and ph.classify(press) == "aeropress"
+
+
+def test_a_drip_after_the_lift_or_a_squeeze_on_the_cup_does_not_move_the_yield():
+    import phases as ph
+    tail = [[30 + i / 10, -250.0, 0] for i in range(50)]
+    tail[30][1] = 4.0                                        # a drip onto the tared spot
+    squeezed = _shot()
+    squeezed[-1][1] = 45.0                                   # gripping the cup to lift it
+    assert ph.final_weight(_shot() + tail) == 36 and ph.classify(_shot() + tail) == "espresso"
+    assert ph.final_weight(squeezed + tail) == 36
+
+
+def test_a_smoothed_lift_and_drips_after_it_do_not_move_the_yield():
+    import phases as ph
+    lift = [[30.0, w, 0] for w in (25.0, 12.0, 4.0)]           # the scale smoothing the lift
+    smoothed = _shot() + lift + [[30 + i / 10, 0.3, 0] for i in range(30)]
+    assert ph.final_weight(smoothed) == 36
+    drips = _shot() + [[30 + i / 10, 1.5 + i * 0.03, 0] for i in range(50)]   # 1.5 -> 3 g on the platform
+    assert ph.final_weight(drips) == 36 and ph.classify(drips) == "espresso"
+
+
+def test_what_happens_at_the_lift_is_not_a_knock_and_a_press_then_lift_keeps_its_press():
+    import phases as ph
+    import sim
+    squeezed = _shot()
+    squeezed[-1][1] = 45.0
+    assert ph.suspects(squeezed + [[30 + i / 10, -250.0, 0] for i in range(50)]) == []
+    press = [list(x) for x in sim.curve("aeropress")[:1250]]              # pressed, then lifted
+    fall = [[125.0, 200 - i * 40, 0] for i in range(1, 12)]              # smoothed, down to -240
+    assert ph.classify(press + fall) == "aeropress"
+    assert ph.analyze(press + fall, "aeropress")[1]["total_water_g"] == pytest.approx(200, abs=5)
