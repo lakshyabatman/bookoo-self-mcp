@@ -460,8 +460,10 @@ async def clean_brew(brew_id: int | None = None, ranges: list[dict] | None = Non
             params["excluded_ranges"] = keep
         con.execute("UPDATE brews SET params = ? WHERE id = ?",
                     (json.dumps(params) if params else None, brew_id))
-    reprocess(brew_id)
-    cloud.push(brew["started_at"])
+    try:
+        reprocess(brew_id)
+    finally:
+        cloud.push(brew["started_at"])          # params are saved either way
     after = await get_brew(brew_id, curve_points=0)
     with db.tx() as con:
         raw = con.execute("SELECT count(*) c FROM samples WHERE brew_id = ?", (brew_id,)).fetchone()["c"]
@@ -522,12 +524,14 @@ async def annotate_brew(brew_id: int | None = None, method: str | None = None, r
         if sets:
             con.execute(f"UPDATE brews SET {', '.join(f'{k} = ?' for k in sets)} WHERE id = ?",
                         (*sets.values(), brew_id))
-    if method or recipe or dose_g:
-        reprocess(brew_id)
-    out = await get_brew(brew_id, curve_points=0)
-    if "started_at" in out:
-        cloud.push(out["started_at"])
-    return out
+        started = con.execute("SELECT started_at FROM brews WHERE id = ?", (brew_id,)).fetchone()
+    try:
+        if method or recipe or dose_g:
+            reprocess(brew_id)
+    finally:
+        if started:
+            cloud.push(started["started_at"])   # the annotation is saved either way
+    return await get_brew(brew_id, curve_points=0)
 
 
 @mcp.tool()

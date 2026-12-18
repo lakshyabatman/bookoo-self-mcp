@@ -81,11 +81,15 @@ and the Pi's public IP (`curl -s https://ifconfig.me` on the Pi).
 1. Cluster → **Connection strings** → copy the URI and put your password in place of `<password>`.
 2. Add it to `~/brewd/brewd.env`:
    `BREWD_MONGO_URL=mongodb+srv://<user>:<password>@<cluster>.global.mongocluster.cosmos.azure.com/?tls=true&authMechanism=SCRAM-SHA-256&retrywrites=false&maxIdleTimeMS=120000`
-3. `cd ~/brewd && git pull && .venv/bin/pip install -r requirements.txt && sudo systemctl restart brewd`
+3. Update `~/brewd` to this version the way you installed it (unzip the new `brewd.zip` over it, or
+   `git pull`), then run `~/brewd/.venv/bin/pip install -r ~/brewd/requirements.txt` (adds pymongo)
+   and `sudo systemctl restart brewd`.
 
 Brew once and check the brew appears in the cluster's **Data Explorer**. If it doesn't,
 `journalctl -u brewd | grep "cloud copy"` shows why. A changed home IP shows up as a timeout there:
-update the firewall rule. A free cluster pauses after 60 days with no activity.
+update the firewall rule. While the cloud is unreachable, uploads are skipped for a minute at a time
+rather than retried, and a brew deleted then keeps its cloud copy. A free cluster pauses after 60
+days with no activity.
 
 ## Daily use (just talk to Claude)
 

@@ -18,6 +18,8 @@ def brewd(tmp_path, monkeypatch):
     import db
     monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "test.db"))
     db.init()
+    import cloud
+    monkeypatch.setattr(cloud, "_down_until", 0.0)           # no outage carried between tests
     import brewd as b
     return b
 
@@ -412,3 +414,20 @@ def test_wrapped_pushes_the_brews_it_rederives(brewd, monkeypatch):
         assert out["validation"]["reprocessed"] == [bid]
     asyncio.run(flow())
     assert fake.docs[started]["detector_version"] == brewd.ph.DETECTOR_VERSION
+
+
+def test_offline_cloud_is_skipped_not_waited_on(brewd, monkeypatch):
+    import cloud
+    calls = []
+
+    def offline(started_at):
+        calls.append(started_at)
+        raise ConnectionError("no route to host")
+    monkeypatch.setattr(cloud, "URL", "mongodb://test")
+    monkeypatch.setattr(cloud, "_sync", offline)
+
+    async def flow():
+        cloud.push("a"); cloud.push("a"); cloud.push("b")         # the repeat is merged
+        await _settle()
+    asyncio.run(flow())
+    assert calls == ["a"]                                          # "b" skipped, not timed out

@@ -5,7 +5,7 @@ started_at, which, unlike the local id, isn't reset when the database is. After 
 the brew's current state is pushed in the background, once: a failure is logged, not retried,
 and the brew stays safe in SQLite. With BREWD_MONGO_URL unset, nothing is pushed.
 `brewd.py --reprocess` runs without the service, so it doesn't push: re-derived metrics reach the
-cloud with that brew's next change.
+cloud with that brew's next change. A failed delete leaves the cloud copy behind.
 Library items (bean details, recipe steps) are backed up separately, not embedded here.
 """
 from __future__ import annotations
@@ -14,6 +14,7 @@ import asyncio
 import logging
 import os
 import sqlite3
+import time
 from datetime import datetime, timezone
 
 import db
@@ -56,6 +57,9 @@ def _read_document(con: sqlite3.Connection, started_at: str) -> dict | None:
 _brews = None
 _lock = asyncio.Lock()      # one push at a time, so an older state of a brew never lands last
 _tasks: set[asyncio.Task] = set()
+_pending: set[str] = set()  # a brew already waiting needs no second push: it reads the latest state
+_down_until = 0.0           # after a failure, skip pushes briefly instead of timing out on each
+DOWN_S = 60
 
 
 def _collection():
@@ -79,17 +83,24 @@ def _sync(started_at: str) -> None:
 
 
 async def _push(started_at: str) -> None:
+    global _down_until
     async with _lock:
+        _pending.discard(started_at)
+        if time.monotonic() < _down_until:
+            log.warning("cloud copy of brew %s skipped: cloud unreachable", started_at)
+            return
         try:
             await asyncio.to_thread(_sync, started_at)
         except Exception:  # noqa: BLE001 — the cloud copy must never break saving a brew
+            _down_until = time.monotonic() + DOWN_S
             log.warning("cloud copy of brew %s failed", started_at, exc_info=True)
 
 
 def push(started_at: str) -> None:
     """Copy a brew's current state to the cloud in the background. Call after any change."""
-    if not URL:
+    if not URL or started_at in _pending:
         return
+    _pending.add(started_at)
     t = asyncio.create_task(_push(started_at))
     _tasks.add(t)                       # the loop only keeps weak references to tasks
     t.add_done_callback(_tasks.discard)
