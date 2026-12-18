@@ -22,6 +22,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 import bookoo_proto as bk
+import cloud
 import db
 import phases as ph
 import wrapped as wr
@@ -186,7 +187,12 @@ def brew_out(d: dict) -> dict:
 
 # ---------------------------------------------------------------- MCP
 
-scale = Scale(on_brew=lambda started, samples: asyncio.to_thread(save_brew, started, samples),
+async def on_brew(started_at: str, samples: list) -> None:
+    await asyncio.to_thread(save_brew, started_at, samples)
+    cloud.push(started_at)
+
+
+scale = Scale(on_brew=on_brew,
               address=os.environ.get("BREWD_SCALE_ADDRESS"))
 
 mcp = MCPServer(
@@ -455,6 +461,7 @@ async def clean_brew(brew_id: int | None = None, ranges: list[dict] | None = Non
         con.execute("UPDATE brews SET params = ? WHERE id = ?",
                     (json.dumps(params) if params else None, brew_id))
     reprocess(brew_id)
+    cloud.push(brew["started_at"])
     after = await get_brew(brew_id, curve_points=0)
     with db.tx() as con:
         raw = con.execute("SELECT count(*) c FROM samples WHERE brew_id = ?", (brew_id,)).fetchone()["c"]
@@ -477,6 +484,7 @@ async def delete_brew(brew_id: int) -> dict:
         n = con.execute("SELECT count(*) c FROM samples WHERE brew_id = ?", (brew_id,)).fetchone()["c"]
         con.execute("DELETE FROM brews WHERE id = ?", (brew_id,))      # samples/phases cascade
     log.info("deleted brew %s (%s)", brew_id, brew.get("started_at"))
+    cloud.push(brew["started_at"])                  # the brew is gone, so this deletes its copy
     return {"deleted": True, "brew_id": brew_id, "started_local": local(brew.get("started_at")),
             "method": brew.get("method"), "final_weight_g": brew.get("final_weight_g"),
             "samples_removed": n, "undo": "not possible — the samples are gone"}
@@ -516,7 +524,10 @@ async def annotate_brew(brew_id: int | None = None, method: str | None = None, r
                         (*sets.values(), brew_id))
     if method or recipe or dose_g:
         reprocess(brew_id)
-    return await get_brew(brew_id, curve_points=0)
+    out = await get_brew(brew_id, curve_points=0)
+    if "started_at" in out:
+        cloud.push(out["started_at"])
+    return out
 
 
 @mcp.tool()

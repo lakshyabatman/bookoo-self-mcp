@@ -26,6 +26,8 @@ BREWD_DB=$DIR/brews.db
 BREWD_PUBLIC_HOST=
 # optional: pin your scale if there are several, e.g. AA:BB:CC:DD:EE:FF
 BREWD_SCALE_ADDRESS=
+# optional: Azure DocumentDB connection string for the cloud copy of each brew (README step 4)
+BREWD_MONGO_URL=
 EOF
   chmod 600 "$ENV_FILE"
 fi

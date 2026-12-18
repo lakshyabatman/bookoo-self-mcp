@@ -1,14 +1,25 @@
-"""Cloud copy of each brew, for Azure DocumentDB (MongoDB API).
+"""Cloud copy of each brew, in Azure DocumentDB (MongoDB API).
 
 SQLite stays the source of truth. A brew maps to one self-contained document keyed by its
-started_at, which, unlike the local id, isn't reset when the database is.
+started_at, which, unlike the local id, isn't reset when the database is. After every change
+the brew's current state is pushed in the background, once: a failure is logged, not retried,
+and the brew stays safe in SQLite. With BREWD_MONGO_URL unset, nothing is pushed.
 Library items (bean details, recipe steps) are backed up separately, not embedded here.
 """
 from __future__ import annotations
 
+import asyncio
+import logging
+import os
 import sqlite3
+from datetime import datetime, timezone
+
+from pymongo import MongoClient
 
 import db
+
+log = logging.getLogger("brewd.cloud")
+URL = os.environ.get("BREWD_MONGO_URL", "")
 
 SCHEMA_VERSION = 1
 # foreign keys mean nothing off the Pi: the document carries the joined names instead
@@ -40,3 +51,43 @@ def _read_document(con: sqlite3.Connection, started_at: str) -> dict | None:
                        (brew["id"],)).fetchall()
     doc["samples"] = {k: [r[k] for r in rows] for k in ("t_ms", "weight_g", "flow_gps")}
     return doc
+
+
+_brews = None
+_lock = asyncio.Lock()      # one push at a time, so an older state of a brew never lands last
+_tasks: set[asyncio.Task] = set()
+
+
+def _collection():
+    global _brews
+    if _brews is None:
+        _brews = MongoClient(URL, serverSelectionTimeoutMS=10_000)["brewd"]["brews"]
+    return _brews
+
+
+def _sync(started_at: str) -> None:
+    """Make the cloud document match SQLite: replace it, or delete it if the brew is gone."""
+    with db.tx() as con:
+        doc = brew_document(con, started_at)
+    if doc is None:
+        _collection().delete_one({"_id": started_at})
+    else:
+        doc["synced_at"] = datetime.now(timezone.utc).isoformat()
+        _collection().replace_one({"_id": started_at}, doc, upsert=True)
+
+
+async def _push(started_at: str) -> None:
+    async with _lock:
+        try:
+            await asyncio.to_thread(_sync, started_at)
+        except Exception:  # noqa: BLE001 — the cloud copy must never break saving a brew
+            log.warning("cloud copy of brew %s failed", started_at, exc_info=True)
+
+
+def push(started_at: str) -> None:
+    """Copy a brew's current state to the cloud in the background. Call after any change."""
+    if not URL:
+        return
+    t = asyncio.create_task(_push(started_at))
+    _tasks.add(t)                       # the loop only keeps weak references to tasks
+    t.add_done_callback(_tasks.discard)

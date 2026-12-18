@@ -57,6 +57,36 @@ Claude → Customize → Connectors → **+** → *Add custom connector*
 
 Then try: *"what's my scale reading?"*
 
+## 4. Cloud backup in Azure DocumentDB (optional)
+
+Each brew is copied to an Azure DocumentDB cluster (MongoDB-compatible) right after it's saved,
+and again whenever it's edited, cleaned or deleted. The copy is one document per brew in `brewd.brews`
+(row, phases, raw curve), keyed by the brew's start time. An upload is tried once: if the Pi or
+Azure is offline it's logged and skipped, and the brew stays in SQLite. Brews saved before you set
+this up are not uploaded.
+
+**What you need:** an Azure subscription (the free tier is one cluster per subscription, 32 GB,
+no end date), a [free-tier region](https://learn.microsoft.com/azure/documentdb/free-tier) near you,
+and the Pi's public IP (`curl -s https://ifconfig.me` on the Pi).
+
+**Create the cluster** at [portal.azure.com](https://portal.azure.com):
+1. **Create a resource** → search **Azure DocumentDB** → **Create**.
+2. **Cluster tier** → **Configure** → **Free tier** → **Save**.
+3. **Basics:** a resource group (e.g. `brewd`), a cluster name, a free-tier region, MongoDB 8.0,
+   an admin username and a long random password.
+4. **Networking:** **Public access**, then **+ Add firewall rule** with the Pi's IP as start and end.
+5. **Review + create** → **Create** (a few minutes).
+
+**Connect brewd:**
+1. Cluster → **Connection strings** → copy the URI and put your password in place of `<password>`.
+2. Add it to `~/brewd/brewd.env`:
+   `BREWD_MONGO_URL=mongodb+srv://<user>:<password>@<cluster>.global.mongocluster.cosmos.azure.com/?tls=true&authMechanism=SCRAM-SHA-256&retrywrites=false&maxIdleTimeMS=120000`
+3. `cd ~/brewd && git pull && .venv/bin/pip install -r requirements.txt && sudo systemctl restart brewd`
+
+Brew once and check the brew appears in the cluster's **Data Explorer**. If it doesn't,
+`journalctl -u brewd | grep "cloud copy"` shows why. A changed home IP shows up as a timeout there:
+update the firewall rule. A free cluster pauses after 60 days with no activity.
+
 ## Daily use (just talk to Claude)
 
 - *"Save a recipe: V60 NEO, 15 g, 250 g water at 94 °C, bloom 50 g at 0:00, pour to 150 g at 0:45,

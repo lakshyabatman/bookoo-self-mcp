@@ -316,3 +316,78 @@ def test_brew_document_is_self_contained(brewd):
     assert doc["samples"]["t_ms"] == sorted(doc["samples"]["t_ms"])
     json.dumps(doc)                                              # plain types only
 
+
+
+class FakeBrews:
+    """Stands in for the DocumentDB collection."""
+    def __init__(self):
+        self.docs = {}
+
+    def replace_one(self, flt, doc, upsert):
+        assert upsert
+        self.docs[flt["_id"]] = doc
+
+    def delete_one(self, flt):
+        self.docs.pop(flt["_id"], None)
+
+
+async def _settle():
+    import cloud
+    await asyncio.gather(*cloud._tasks)
+
+
+def test_cloud_copy_follows_save_edit_and_delete(brewd, monkeypatch):
+    import cloud
+    import sim
+    fake = FakeBrews()
+    monkeypatch.setattr(cloud, "URL", "mongodb://test")
+    monkeypatch.setattr(cloud, "_collection", lambda: fake)
+    started = "2026-12-02T09:00:00+00:00"
+
+    async def flow():
+        await brewd.on_brew(started, sim.with_spike(sim.run_session("v60")[1], 150))
+        await _settle()
+        doc = fake.docs[started]
+        assert doc["brew_id"] and doc["synced_at"] and "params" not in doc
+        await brewd.annotate_brew(doc["brew_id"], rating=5)
+        await _settle()
+        assert fake.docs[started]["rating"] == 5
+        await brewd.clean_brew(doc["brew_id"], auto=True)
+        await _settle()
+        assert fake.docs[started]["params"]["excluded_ranges"]
+        await brewd.delete_brew(doc["brew_id"])
+        await _settle()
+        assert started not in fake.docs
+
+    asyncio.run(flow())
+
+
+def test_cloud_failure_never_breaks_saving(brewd, monkeypatch, caplog):
+    import cloud
+    import db
+    import sim
+
+    def offline():
+        raise ConnectionError("no route to host")
+    monkeypatch.setattr(cloud, "URL", "mongodb://test")
+    monkeypatch.setattr(cloud, "_collection", offline)
+    started = "2026-12-02T09:00:00+00:00"
+
+    async def flow():
+        await brewd.on_brew(started, sim.run_session("espresso")[1])
+        await _settle()
+    asyncio.run(flow())
+    assert db.connect().execute("SELECT count(*) FROM brews WHERE started_at = ?", (started,)).fetchone()[0] == 1
+    assert "cloud copy of brew" in caplog.text
+
+
+def test_no_cloud_url_pushes_nothing(brewd, monkeypatch):
+    import cloud
+    import sim
+    monkeypatch.setattr(cloud, "URL", "")
+    monkeypatch.setattr(cloud, "_collection", lambda: pytest.fail("cloud used without a URL"))
+
+    async def flow():
+        await brewd.on_brew("2026-12-02T09:00:00+00:00", sim.run_session("espresso")[1])
+        assert not cloud._tasks
+    asyncio.run(flow())
