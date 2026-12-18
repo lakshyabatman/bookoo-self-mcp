@@ -391,3 +391,24 @@ def test_no_cloud_url_pushes_nothing(brewd, monkeypatch):
         await brewd.on_brew("2026-12-02T09:00:00+00:00", sim.run_session("espresso")[1])
         assert not cloud._tasks
     asyncio.run(flow())
+
+
+def test_wrapped_pushes_the_brews_it_rederives(brewd, monkeypatch):
+    import cloud
+    import db
+    import sim
+    from datetime import datetime, timedelta, timezone
+    fake = FakeBrews()
+    monkeypatch.setattr(cloud, "URL", "mongodb://test")
+    monkeypatch.setattr(cloud, "_collection", lambda: fake)
+    started = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+    bid = brewd.save_brew(started, sim.run_session("v60")[1])          # saved without a push
+    with db.tx() as con:
+        con.execute("UPDATE brews SET detector_version = 0 WHERE id = ?", (bid,))
+
+    async def flow():
+        out = await brewd.brew_wrapped("1m")
+        await _settle()
+        assert out["validation"]["reprocessed"] == [bid]
+    asyncio.run(flow())
+    assert fake.docs[started]["detector_version"] == brewd.ph.DETECTOR_VERSION

@@ -595,7 +595,12 @@ async def brew_wrapped(period: Literal["1m", "3m", "1y"] = "1m") -> dict:
     when a figure rests on few."""
     # a thread, not the event loop: after a detector bump this re-derives a year of curves, and
     # the loop also carries the live BLE stream
-    return await asyncio.to_thread(_wrapped, period)
+    out = await asyncio.to_thread(_wrapped, period)
+    if ids := out["validation"]["reprocessed"]:
+        with db.tx() as con:
+            for r in con.execute(f"SELECT started_at FROM brews WHERE id IN ({','.join('?' * len(ids))})", ids):
+                cloud.push(r["started_at"])
+    return out
 
 
 @mcp.custom_route("/health", methods=["GET"])

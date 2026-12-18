@@ -4,6 +4,8 @@ SQLite stays the source of truth. A brew maps to one self-contained document key
 started_at, which, unlike the local id, isn't reset when the database is. After every change
 the brew's current state is pushed in the background, once: a failure is logged, not retried,
 and the brew stays safe in SQLite. With BREWD_MONGO_URL unset, nothing is pushed.
+`brewd.py --reprocess` runs without the service, so it doesn't push: re-derived metrics reach the
+cloud with that brew's next change.
 Library items (bean details, recipe steps) are backed up separately, not embedded here.
 """
 from __future__ import annotations
@@ -13,8 +15,6 @@ import logging
 import os
 import sqlite3
 from datetime import datetime, timezone
-
-from pymongo import MongoClient
 
 import db
 
@@ -61,7 +61,9 @@ _tasks: set[asyncio.Task] = set()
 def _collection():
     global _brews
     if _brews is None:
-        _brews = MongoClient(URL, serverSelectionTimeoutMS=10_000)["brewd"]["brews"]
+        from pymongo import MongoClient      # only needed once the cloud copy is turned on
+        # timeoutMS bounds the whole call, so a dead connection can't hold the lock for minutes
+        _brews = MongoClient(URL, timeoutMS=15_000)["brewd"]["brews"]
     return _brews
 
 
