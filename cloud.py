@@ -1,7 +1,9 @@
 """Cloud copy of each brew, for Azure DocumentDB (MongoDB API).
 
 SQLite stays the source of truth. A brew maps to one self-contained document keyed by its
-started_at, which is unique and, unlike the local id, never reused after the SD card is lost.
+started_at. Unlike the local id, which restarts at 1 on a fresh database, a timestamp only
+repeats if the clock does, so uploads must still not overwrite a document whose brew_id differs.
+Library items (bean details, recipe steps) are backed up separately, not embedded here.
 """
 from __future__ import annotations
 
