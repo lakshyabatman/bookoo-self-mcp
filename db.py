@@ -57,6 +57,7 @@ CREATE INDEX IF NOT EXISTS brews_started ON brews (started_at);
 
 CREATE TABLE IF NOT EXISTS cloud_queue (  -- brews still to copy to the cloud; written with the brew
   started_at TEXT PRIMARY KEY,           -- the brew's cloud document _id
+  brew_id INTEGER NOT NULL,              -- the cloud document is touched only if it matches
   op TEXT NOT NULL CHECK (op IN ('upsert', 'delete')),
   queued_at TEXT NOT NULL);
 """

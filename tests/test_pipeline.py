@@ -321,6 +321,6 @@ def test_cloud_queue_only_takes_known_ops(brewd):
     import sqlite3
     import db
     with db.tx() as con:
-        con.execute("INSERT INTO cloud_queue VALUES ('2026-12-02T09:00:00+00:00', 'upsert', 'now')")
+        con.execute("INSERT INTO cloud_queue VALUES ('2026-12-02T09:00:00+00:00', 1, 'upsert', 'now')")
         with pytest.raises(sqlite3.IntegrityError):
-            con.execute("INSERT INTO cloud_queue VALUES ('2026-12-03T09:00:00+00:00', 'drop', 'now')")
+            con.execute("INSERT INTO cloud_queue VALUES ('2026-12-03T09:00:00+00:00', 2, 'drop', 'now')")
