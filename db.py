@@ -54,18 +54,6 @@ CREATE TABLE IF NOT EXISTS phases (
   PRIMARY KEY (brew_id, seq));
 
 CREATE INDEX IF NOT EXISTS brews_started ON brews (started_at);
-
-CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
--- names this database in the cloud: a reflashed Pi gets a new one, so its brews can't overwrite
--- documents whose started_at they happen to repeat
-INSERT OR IGNORE INTO meta VALUES ('db_id', lower(hex(randomblob(16))));
-
-CREATE TABLE IF NOT EXISTS cloud_queue (  -- brews still to copy to the cloud; written with the brew
-  started_at TEXT NOT NULL,              -- the brew's cloud document _id
-  brew_id INTEGER NOT NULL,              -- a deleted brew and a new one can share a started_at
-  op TEXT NOT NULL CHECK (op IN ('upsert', 'delete')),
-  queued_at TEXT NOT NULL,
-  PRIMARY KEY (started_at, brew_id));
 """
 
 # a brew row with its recipe/bean/water/gear names joined in

@@ -1,9 +1,7 @@
 """Cloud copy of each brew, for Azure DocumentDB (MongoDB API).
 
 SQLite stays the source of truth. A brew maps to one self-contained document keyed by its
-started_at. A timestamp can still repeat (the Pi has no clock battery), so each document also
-carries db_id and brew_id, and an upload may only replace or delete a document whose db_id and
-brew_id match its own.
+started_at, which, unlike the local id, isn't reset when the database is.
 Library items (bean details, recipe steps) are backed up separately, not embedded here.
 """
 from __future__ import annotations
@@ -32,8 +30,7 @@ def _read_document(con: sqlite3.Connection, started_at: str) -> dict | None:
     brew = db.row(con.execute(db.BREW_SELECT + " WHERE b.started_at = ?", (started_at,)).fetchone())
     if brew is None:
         return None
-    db_id = con.execute("SELECT value FROM meta WHERE key = 'db_id'").fetchone()["value"]
-    doc = {"_id": started_at, "schema_version": SCHEMA_VERSION, "db_id": db_id, "brew_id": brew["id"]}
+    doc = {"_id": started_at, "schema_version": SCHEMA_VERSION, "brew_id": brew["id"]}
     doc |= {k: v for k, v in brew.items() if v is not None and k not in _LOCAL_KEYS}
     doc["phases"] = [dict(p) for p in con.execute(
         "SELECT seq, kind, start_ms, end_ms, water_g, avg_flow_gps FROM phases "
