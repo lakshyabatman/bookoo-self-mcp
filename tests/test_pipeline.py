@@ -421,8 +421,9 @@ def test_offline_cloud_is_skipped_not_waited_on(brewd, monkeypatch):
     calls = []
 
     def offline(started_at):
+        from pymongo.errors import ServerSelectionTimeoutError
         calls.append(started_at)
-        raise ConnectionError("no route to host")
+        raise ServerSelectionTimeoutError("no route to host")
     monkeypatch.setattr(cloud, "URL", "mongodb://test")
     monkeypatch.setattr(cloud, "_sync", offline)
 
@@ -431,3 +432,21 @@ def test_offline_cloud_is_skipped_not_waited_on(brewd, monkeypatch):
         await _settle()
     asyncio.run(flow())
     assert calls == ["a"]                                          # "b" skipped, not timed out
+
+
+def test_one_bad_document_does_not_stop_the_rest(brewd, monkeypatch):
+    import cloud
+    calls = []
+
+    def bad_then_fine(started_at):
+        calls.append(started_at)
+        if started_at == "a":
+            raise ValueError("document too large")
+    monkeypatch.setattr(cloud, "URL", "mongodb://test")
+    monkeypatch.setattr(cloud, "_sync", bad_then_fine)
+
+    async def flow():
+        cloud.push("a"); cloud.push("b")
+        await _settle()
+    asyncio.run(flow())
+    assert calls == ["a", "b"]
