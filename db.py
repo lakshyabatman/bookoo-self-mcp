@@ -54,6 +54,19 @@ CREATE TABLE IF NOT EXISTS phases (
   PRIMARY KEY (brew_id, seq));
 
 CREATE INDEX IF NOT EXISTS brews_started ON brews (started_at);
+
+CREATE TABLE IF NOT EXISTS cloud_queue (  -- brews still to copy to the cloud; written with the brew
+  started_at TEXT PRIMARY KEY,           -- the brew's cloud document _id
+  op TEXT NOT NULL CHECK (op IN ('upsert', 'delete')),
+  queued_at TEXT NOT NULL);
+"""
+
+# a brew row with its recipe/bean/water/gear names joined in
+BREW_SELECT = """
+SELECT b.*, r.slug AS recipe, be.name AS bean, w.name AS water, g1.name AS grinder, g2.name AS brewer
+FROM brews b LEFT JOIN recipes r ON r.id = b.recipe_id LEFT JOIN beans be ON be.id = b.bean_id
+LEFT JOIN waters w ON w.id = b.water_id LEFT JOIN gear g1 ON g1.id = b.grinder_id
+LEFT JOIN gear g2 ON g2.id = b.brewer_id
 """
 
 

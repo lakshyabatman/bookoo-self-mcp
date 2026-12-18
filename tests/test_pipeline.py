@@ -288,3 +288,39 @@ def test_what_happens_at_the_lift_is_not_a_knock_and_a_press_then_lift_keeps_its
     fall = [[125.0, 200 - i * 40, 0] for i in range(1, 12)]              # smoothed, down to -240
     assert ph.classify(press + fall) == "aeropress"
     assert ph.analyze(press + fall, "aeropress")[1]["total_water_g"] == pytest.approx(200, abs=5)
+
+
+def test_brew_document_is_self_contained(brewd):
+    import json
+    import cloud
+    import db
+    import sim
+    asyncio.run(brewd.arm_brew(method="pourover", bean="Test Bean", grinder="Test Grinder", dose_g=15))
+    started = "2026-12-02T09:00:00+00:00"
+    bid = brewd.save_brew(started, sim.with_spike(sim.run_session("v60")[1], 150))
+    asyncio.run(brewd.clean_brew(bid, auto=True))
+    asyncio.run(brewd.annotate_brew(bid, rating=4))
+    with db.tx() as con:
+        doc = cloud.brew_document(con, started)
+        n_raw = con.execute("SELECT count(*) FROM samples WHERE brew_id = ?", (bid,)).fetchone()[0]
+        n_phases = con.execute("SELECT count(*) FROM phases WHERE brew_id = ?", (bid,)).fetchone()[0]
+        assert cloud.brew_document(con, "2020-01-01T00:00:00+00:00") is None
+    assert doc["_id"] == started and doc["brew_id"] == bid and doc["schema_version"] == 1
+    assert doc["bean"] == "Test Bean" and doc["grinder"] == "Test Grinder" and doc["rating"] == 4
+    assert [k for k in doc if k.endswith("_id") and k not in ("_id", "brew_id")] == [] and "id" not in doc
+    assert "recipe" not in doc                                   # empty fields are left out
+    assert doc["params"]["excluded_ranges"] and isinstance(doc["metrics"], dict)
+    assert len(doc["phases"]) == n_phases and "brew_id" not in doc["phases"][0]
+    # raw curve, spike included: the exclusion lives in params, as in SQLite
+    assert {len(v) for v in doc["samples"].values()} == {n_raw}
+    assert doc["samples"]["t_ms"] == sorted(doc["samples"]["t_ms"])
+    json.dumps(doc)                                              # plain types only
+
+
+def test_cloud_queue_only_takes_known_ops(brewd):
+    import sqlite3
+    import db
+    with db.tx() as con:
+        con.execute("INSERT INTO cloud_queue VALUES ('2026-12-02T09:00:00+00:00', 'upsert', 'now')")
+        with pytest.raises(sqlite3.IntegrityError):
+            con.execute("INSERT INTO cloud_queue VALUES ('2026-12-03T09:00:00+00:00', 'drop', 'now')")

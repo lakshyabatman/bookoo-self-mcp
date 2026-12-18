@@ -175,14 +175,6 @@ def reprocess(brew_id: int | None = None) -> int:
 
 # ---------------------------------------------------------------- read helpers
 
-BREW_SELECT = """
-SELECT b.*, r.slug AS recipe, be.name AS bean, w.name AS water, g1.name AS grinder, g2.name AS brewer
-FROM brews b LEFT JOIN recipes r ON r.id = b.recipe_id LEFT JOIN beans be ON be.id = b.bean_id
-LEFT JOIN waters w ON w.id = b.water_id LEFT JOIN gear g1 ON g1.id = b.grinder_id
-LEFT JOIN gear g2 ON g2.id = b.brewer_id
-"""
-
-
 def brew_out(d: dict) -> dict:
     d = {k: v for k, v in d.items() if v is not None and not k.endswith("_id")}
     d["started_local"] = local(d.get("started_at"))
@@ -385,7 +377,7 @@ async def list_library() -> dict:
 async def list_brews(limit: int = 15, since: str | None = None, method: str | None = None,
                      bean: str | None = None, recipe: str | None = None) -> list[dict]:
     """Recent brews, newest first, with metrics. `since` is an ISO date."""
-    q, a = BREW_SELECT + " WHERE 1=1", []
+    q, a = db.BREW_SELECT + " WHERE 1=1", []
     for cond, val in (("b.started_at >= ?", since), ("b.method = ?", method),
                       ("lower(be.name) LIKE lower(?)", f"%{bean}%" if bean else None),
                       ("r.slug = ?", recipe)):
@@ -404,7 +396,7 @@ async def get_brew(brew_id: int | None = None, curve_points: int = 30) -> dict:
     """One brew in full: metrics, phases, recipe adherence and a downsampled weight curve.
     Omit brew_id for the latest brew."""
     with db.tx() as con:
-        r = con.execute(BREW_SELECT + (" WHERE b.id = ?" if brew_id else " ORDER BY b.started_at DESC LIMIT 1"),
+        r = con.execute(db.BREW_SELECT + (" WHERE b.id = ?" if brew_id else " ORDER BY b.started_at DESC LIMIT 1"),
                         (brew_id,) if brew_id else ()).fetchone()
         if not r:
             return {"error": "no such brew"}
@@ -479,7 +471,7 @@ async def delete_brew(brew_id: int) -> dict:
     first if they're asking for several at once. brew_id is required: there is deliberately no
     way to delete everything in one call."""
     with db.tx() as con:
-        brew = db.row(con.execute(BREW_SELECT + " WHERE b.id = ?", (brew_id,)).fetchone())
+        brew = db.row(con.execute(db.BREW_SELECT + " WHERE b.id = ?", (brew_id,)).fetchone())
         if not brew:
             return {"error": f"no brew {brew_id}"}
         n = con.execute("SELECT count(*) c FROM samples WHERE brew_id = ?", (brew_id,)).fetchone()["c"]
@@ -573,7 +565,7 @@ def _wrapped(period: str) -> dict:
             " AND NOT EXISTS (SELECT 1 FROM json_each(b.params, '$.excluded_ranges') x "
             "WHERE s.t_ms BETWEEN json_extract(x.value, '$.from_ms') AND json_extract(x.value, '$.to_ms')) "
             "GROUP BY b.id", (wr.MIN_BREWED_G, *window))}
-        rows = [brew_out(db.row(r)) for r in con.execute(BREW_SELECT + in_window, window)]
+        rows = [brew_out(db.row(r)) for r in con.execute(db.BREW_SELECT + in_window, window)]
     out = {"period": period, "from_local": local(window[0]), "to_local": local(window[1]),
            **wr.summarize(rows, held, failed)}
     out["validation"]["reprocessed"] = [i for i in stale if i not in failed]
