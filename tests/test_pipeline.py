@@ -306,8 +306,9 @@ def test_brew_document_is_self_contained(brewd):
         n_phases = con.execute("SELECT count(*) FROM phases WHERE brew_id = ?", (bid,)).fetchone()[0]
         assert cloud.brew_document(con, "2020-01-01T00:00:00+00:00") is None
     assert doc["_id"] == started and doc["brew_id"] == bid and doc["schema_version"] == 1
+    assert len(doc["db_id"]) == 32
     assert doc["bean"] == "Test Bean" and doc["grinder"] == "Test Grinder" and doc["rating"] == 4
-    assert [k for k in doc if k.endswith("_id") and k not in ("_id", "brew_id")] == [] and "id" not in doc
+    assert [k for k in doc if k.endswith("_id") and k not in ("_id", "db_id", "brew_id")] == [] and "id" not in doc
     assert "recipe" not in doc                                   # empty fields are left out
     assert doc["params"]["excluded_ranges"] and isinstance(doc["metrics"], dict)
     assert len(doc["phases"]) == n_phases and "brew_id" not in doc["phases"][0]
@@ -322,5 +323,17 @@ def test_cloud_queue_only_takes_known_ops(brewd):
     import db
     with db.tx() as con:
         con.execute("INSERT INTO cloud_queue VALUES ('2026-12-02T09:00:00+00:00', 1, 'upsert', 'now')")
+        # a deleted brew and a new one at the same second keep separate entries
+        con.execute("INSERT INTO cloud_queue VALUES ('2026-12-02T09:00:00+00:00', 2, 'delete', 'now')")
         with pytest.raises(sqlite3.IntegrityError):
             con.execute("INSERT INTO cloud_queue VALUES ('2026-12-03T09:00:00+00:00', 2, 'drop', 'now')")
+
+
+def test_db_id_is_stable_per_database(brewd, tmp_path, monkeypatch):
+    import db
+    first = db.connect().execute("SELECT value FROM meta WHERE key = 'db_id'").fetchone()[0]
+    db.init()                                                    # every restart re-runs the schema
+    assert db.connect().execute("SELECT value FROM meta WHERE key = 'db_id'").fetchone()[0] == first
+    monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "fresh.db"))
+    db.init()
+    assert db.connect().execute("SELECT value FROM meta WHERE key = 'db_id'").fetchone()[0] != first
