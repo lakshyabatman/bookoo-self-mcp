@@ -60,7 +60,8 @@ Then try: *"what's my scale reading?"*
 ## 4. Cloud backup in Azure DocumentDB (optional)
 
 Each brew is copied to an Azure DocumentDB cluster (MongoDB-compatible) right after it's saved,
-and again whenever it's edited, cleaned or deleted. The copy is one document per brew in `brewd.brews`
+and again whenever it's edited, cleaned or deleted. Recipes, beans, waters and gear go to
+`brewd.library` (one document each, e.g. `recipe:v60`) whenever one is added or changed. The copy is one document per brew in `brewd.brews`
 (row, phases, raw curve), keyed by the brew's start time. An upload is tried once: if the Pi or
 Azure is offline it's logged and skipped, and the brew stays in SQLite. Brews saved before you set
 this up are not uploaded.
@@ -148,5 +149,5 @@ journalctl -u brewd -n 100         # logs
 sqlite3 ~/brewd/brews.db 'select id, started_at, method, metrics from brews order by id desc limit 5'
 ```
 Backups: each brew is copied to Azure DocumentDB (step 4); there is no local backup any more, so
-without step 4 nothing is backed up, and recipes and the bean/water/gear library aren't yet. The token lives in `~/brewd/brewd.env`.
+without step 4 nothing is backed up. Recipes and the bean/water/gear library are copied too. The token lives in `~/brewd/brewd.env`.
 Rotate it by editing the file, restarting, and updating the header in Claude.
