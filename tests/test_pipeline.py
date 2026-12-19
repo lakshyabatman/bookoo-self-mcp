@@ -450,3 +450,60 @@ def test_one_bad_document_does_not_stop_the_rest(brewd, monkeypatch):
         await _settle()
     asyncio.run(flow())
     assert calls == ["a", "b"]
+
+
+def test_synced_flag_tracks_the_cloud_copy(brewd, monkeypatch):
+    import cloud
+    import db
+    import sim
+    fake = FakeBrews()
+    monkeypatch.setattr(cloud, "URL", "mongodb://test")
+    monkeypatch.setattr(cloud, "_collection", lambda: fake)
+    started = "2026-12-02T09:00:00+00:00"
+
+    async def flow():
+        await brewd.on_brew(started, sim.run_session("v60")[1])
+        await _settle()
+        b = await brewd.get_brew(curve_points=0)
+        assert b["cloud_synced_at"] == fake.docs[started]["synced_at"]
+        assert "cloud_synced_at" not in fake.docs[started]        # local bookkeeping only
+        assert (await brewd.list_brews())[0]["cloud_synced_at"]
+        brewd.reprocess(b["id"])                                  # a change with no push...
+        assert (await brewd.get_brew(curve_points=0))["cloud_synced_at"] is None   # ...shows
+        await brewd.annotate_brew(b["id"], rating=3)
+        await _settle()
+        assert (await brewd.get_brew(curve_points=0))["cloud_synced_at"]
+    asyncio.run(flow())
+
+
+def test_a_change_during_upload_leaves_the_brew_unsynced(brewd, monkeypatch):
+    import cloud
+    import db
+    import sim
+    started = "2026-12-02T09:00:00+00:00"
+    bid = brewd.save_brew(started, sim.run_session("v60")[1])
+
+    class EditedMidUpload(FakeBrews):
+        def replace_one(self, flt, doc, upsert):
+            super().replace_one(flt, doc, upsert)
+            with db.tx() as con:                                   # an annotate lands meanwhile
+                con.execute("UPDATE brews SET rating = 2 WHERE id = ?", (bid,))
+    monkeypatch.setattr(cloud, "_collection", lambda: EditedMidUpload())
+    cloud._sync(started)
+    with db.tx() as con:
+        assert con.execute("SELECT cloud_synced_at FROM brews WHERE id = ?", (bid,)).fetchone()[0] is None
+
+
+def test_init_adds_the_synced_column_to_old_databases(tmp_path, monkeypatch):
+    import sqlite3
+    import db
+    path = str(tmp_path / "old.db")
+    con = sqlite3.connect(path)
+    con.executescript(db.SCHEMA.replace(",\n  cloud_synced_at TEXT)", ")"))
+    con.execute("INSERT INTO brews (started_at) VALUES ('2026-01-01T00:00:00+00:00')")
+    assert "cloud_synced_at" not in {r[1] for r in con.execute("PRAGMA table_info(brews)")}
+    con.commit(); con.close()
+    monkeypatch.setattr(db, "DB_PATH", path)
+    db.init(); db.init()                                           # idempotent across restarts
+    r = db.connect().execute("SELECT cloud_synced_at FROM brews").fetchone()
+    assert r["cloud_synced_at"] is None

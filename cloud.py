@@ -24,7 +24,8 @@ URL = os.environ.get("BREWD_MONGO_URL", "")
 
 SCHEMA_VERSION = 1
 # foreign keys mean nothing off the Pi: the document carries the joined names instead
-_LOCAL_KEYS = {"id", "started_at", "recipe_id", "bean_id", "water_id", "brewer_id", "grinder_id"}
+_LOCAL_KEYS = {"id", "started_at", "recipe_id", "bean_id", "water_id", "brewer_id", "grinder_id",
+               "cloud_synced_at"}
 
 
 def brew_document(con: sqlite3.Connection, started_at: str) -> dict | None:
@@ -77,9 +78,14 @@ def _sync(started_at: str) -> None:
         doc = brew_document(con, started_at)
     if doc is None:
         _collection().delete_one({"_id": started_at})
-    else:
-        doc["synced_at"] = datetime.now(timezone.utc).isoformat()
-        _collection().replace_one({"_id": started_at}, doc, upsert=True)
+        return
+    synced_at = datetime.now(timezone.utc).isoformat()
+    _collection().replace_one({"_id": started_at}, doc | {"synced_at": synced_at}, upsert=True)
+    with db.tx() as con:
+        # mark it only if nothing changed while uploading; otherwise that change's push will
+        con.execute("BEGIN IMMEDIATE")
+        if brew_document(con, started_at) == doc:
+            con.execute("UPDATE brews SET cloud_synced_at = ? WHERE started_at = ?", (synced_at, started_at))
 
 
 async def _push(started_at: str) -> None:

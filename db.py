@@ -42,7 +42,8 @@ CREATE TABLE IF NOT EXISTS brews (
   duration_s REAL, final_weight_g REAL,
   params TEXT, metrics TEXT, adherence TEXT,             -- JSON
   rating INT, tds REAL, tasting_notes TEXT,
-  detector_version INT);
+  detector_version INT,
+  cloud_synced_at TEXT);                                 -- NULL until uploaded, and after any change
 
 CREATE TABLE IF NOT EXISTS samples (
   brew_id INT REFERENCES brews ON DELETE CASCADE, t_ms INT, weight_g REAL, flow_gps REAL,
@@ -82,9 +83,21 @@ def tx():
         con.close()
 
 
+# any change to a brew (an edit, a clean, a re-derive) means its cloud copy is out of date;
+# phases/samples only change alongside a brews UPDATE, so watching brews is enough
+SYNC_TRIGGER = """
+CREATE TRIGGER IF NOT EXISTS brews_unsynced AFTER UPDATE ON brews
+WHEN NEW.cloud_synced_at IS OLD.cloud_synced_at AND OLD.cloud_synced_at IS NOT NULL
+BEGIN UPDATE brews SET cloud_synced_at = NULL WHERE id = NEW.id; END;
+"""
+
+
 def init() -> None:
     con = connect()
     con.executescript(SCHEMA)
+    if "cloud_synced_at" not in {r["name"] for r in con.execute("PRAGMA table_info(brews)")}:
+        con.execute("ALTER TABLE brews ADD COLUMN cloud_synced_at TEXT")   # databases from before it
+    con.executescript(SYNC_TRIGGER)
     con.close()
 
 

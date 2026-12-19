@@ -179,6 +179,8 @@ def reprocess(brew_id: int | None = None) -> int:
 def brew_out(d: dict) -> dict:
     d = {k: v for k, v in d.items() if v is not None and not k.endswith("_id")}
     d["started_local"] = local(d.get("started_at"))
+    if cloud.URL:
+        d.setdefault("cloud_synced_at", None)    # null: not in the cloud yet, or changed since
     out = d.get("metrics", {}).get("yield_g") or d.get("metrics", {}).get("total_water_g")
     if d.get("dose_g") and out:
         d["ratio"] = f"1:{out / d['dose_g']:.2f}"
@@ -400,7 +402,8 @@ async def list_brews(limit: int = 15, since: str | None = None, method: str | No
 @mcp.tool()
 async def get_brew(brew_id: int | None = None, curve_points: int = 30) -> dict:
     """One brew in full: metrics, phases, recipe adherence and a downsampled weight curve.
-    Omit brew_id for the latest brew."""
+    Omit brew_id for the latest brew. cloud_synced_at, when present, is when the cloud copy was
+    last brought up to date; null means it isn't uploaded or has changed since."""
     with db.tx() as con:
         r = con.execute(db.BREW_SELECT + (" WHERE b.id = ?" if brew_id else " ORDER BY b.started_at DESC LIMIT 1"),
                         (brew_id,) if brew_id else ()).fetchone()
