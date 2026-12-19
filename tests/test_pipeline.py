@@ -20,6 +20,9 @@ def brewd(tmp_path, monkeypatch):
     db.init()
     import cloud
     monkeypatch.setattr(cloud, "_down_until", 0.0)           # no outage carried between tests
+    monkeypatch.setattr(cloud, "_lock", asyncio.Lock())      # each test runs its own event loop
+    monkeypatch.setattr(cloud, "_library_sent", {})
+    monkeypatch.setattr(cloud, "_library", lambda: FakeLibrary())
     import brewd as b
     return b
 
@@ -347,6 +350,15 @@ class SearchableBrews(FakeBrews):
         return Cursor(hits)
 
 
+class FakeLibrary:
+    def __init__(self, docs=None):
+        self.docs = {} if docs is None else docs
+
+    def bulk_write(self, ops):
+        for op in ops:
+            self.docs[op._filter["_id"]] = op._doc
+
+
 async def _settle():
     import cloud
     await asyncio.gather(*cloud._tasks)
@@ -548,7 +560,7 @@ def test_sync_to_cloud_uploads_what_is_unsynced(brewd, monkeypatch):
 
     async def flow():
         r = await brewd.sync_to_cloud(limit=2)
-        assert r == {"synced": 2, "failed": [], "remaining": 1}
+        assert r == {"library_synced": 0, "synced": 2, "failed": [], "remaining": 1}
         assert sorted(fake.docs) == ["2026-12-01T09:00:00+00:00", "2026-12-02T09:00:00+00:00"]
         assert (await brewd.sync_to_cloud())["remaining"] == 0
     asyncio.run(flow())
@@ -641,3 +653,47 @@ def test_cloud_fallback_asks_when_an_id_was_reused(brewd, monkeypatch):
         picked = await brewd.get_brew(started_at="2026-12-01T09:00:00+00:00", curve_points=0)
         assert picked["source"] == "cloud" and picked["started_at"] == "2026-12-01T09:00:00+00:00"
     asyncio.run(flow())
+
+
+def test_library_goes_to_the_cloud_when_it_changes(brewd, monkeypatch):
+    import cloud
+    lib = FakeLibrary()
+    monkeypatch.setattr(cloud, "URL", "mongodb://test")
+    monkeypatch.setattr(cloud, "_collection", lambda: FakeBrews())
+    monkeypatch.setattr(cloud, "_library", lambda: lib)
+    sent = []
+    real = cloud._sync_library
+    monkeypatch.setattr(cloud, "_sync_library", lambda: sent.append(real()) or sent[-1])
+
+    async def flow():
+        await brewd.save_recipe("v60", "pourover", dose_g=15, water_g=250, brewer="V60 NEO",
+                                grinder="Timemore 64S", steps=[{"kind": "bloom", "at_s": 0, "to_g": 50}])
+        await _settle()
+        assert sent == [3]                                       # recipe + the two gear it named
+        r = lib.docs["recipe:v60"]
+        assert r["kind"] == "recipe" and r["brewer"] == "V60 NEO" and r["steps"][0]["to_g"] == 50
+        assert not any(k.endswith("_id") for k in r if k != "_id") and r["synced_at"]
+        assert lib.docs["gear:Timemore 64S"]["gear_kind"] == "grinder"
+        await brewd.save_library_item("bean", "Kenya Kiambu", {"origin": "Kenya"})
+        await _settle()
+        assert sent[-1] == 1 and lib.docs["bean:Kenya Kiambu"]["origin"] == "Kenya"
+        await brewd.save_library_item("bean", "Kenya Kiambu", {"origin": "Kenya"})   # no change
+        await _settle()
+        assert sent[-1] == 0                                     # nothing re-sent
+    asyncio.run(flow())
+
+
+def test_brewing_with_a_new_bean_backs_it_up(brewd, monkeypatch):
+    import cloud
+    import sim
+    lib = FakeLibrary()
+    monkeypatch.setattr(cloud, "URL", "mongodb://test")
+    monkeypatch.setattr(cloud, "_collection", lambda: FakeBrews())
+    monkeypatch.setattr(cloud, "_library", lambda: lib)
+
+    async def flow():
+        await brewd.arm_brew(method="espresso", bean="Brand New Bean")
+        await brewd.on_brew("2026-12-02T09:00:00+00:00", sim.run_session("espresso")[1])
+        await _settle()
+    asyncio.run(flow())
+    assert "bean:Brand New Bean" in lib.docs

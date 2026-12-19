@@ -194,6 +194,7 @@ def brew_out(d: dict) -> dict:
 async def on_brew(started_at: str, samples: list) -> None:
     await asyncio.to_thread(save_brew, started_at, samples)
     cloud.push(started_at)
+    cloud.push_library()                  # the armed bean/water/gear may be new
 
 
 scale = Scale(on_brew=on_brew,
@@ -340,6 +341,7 @@ async def save_recipe(slug: str, method: str, name: str | None = None, dose_g: f
             (slug, name or slug, method, db.resolve(con, "gear", brewer, kind="brewer"),
              db.resolve(con, "gear", grinder, kind="grinder"), db.resolve(con, "waters", water),
              dose_g, water_g, temp_c, grind_setting, json.dumps(steps or []), notes))
+    cloud.push_library()
     return next(r for r in await list_recipes() if r["slug"] == slug)
 
 
@@ -372,7 +374,9 @@ async def save_library_item(kind: str, name: str, details: dict | None = None) -
         if fields:
             con.execute(f"UPDATE {table} SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ?",
                         (*fields.values(), i))
-        return dict(con.execute(f"SELECT * FROM {table} WHERE id = ?", (i,)).fetchone())
+        item = dict(con.execute(f"SELECT * FROM {table} WHERE id = ?", (i,)).fetchone())
+    cloud.push_library()
+    return item
 
 
 @mcp.tool()
@@ -582,6 +586,7 @@ async def annotate_brew(brew_id: int | None = None, method: str | None = None, r
     finally:
         if started:
             cloud.push(started["started_at"])   # the annotation is saved either way
+        cloud.push_library()                    # a newly named bean/water/gear is created
     return await get_brew(brew_id, curve_points=0)
 
 
@@ -661,7 +666,7 @@ async def brew_wrapped(period: Literal["1m", "3m", "1y"] = "1m") -> dict:
 @mcp.tool()
 async def sync_to_cloud(limit: int = 50) -> dict:
     """Upload brews whose cloud copy is missing or out of date (cloud_synced_at null), oldest
-    first, up to `limit`. Only call it when the user asks to sync or back up to the cloud. Brews
+    first, up to `limit`, plus any changed recipes and library items. Only call it when the user asks to sync or back up to the cloud. Brews
     saved before the cloud copy was set up count as not synced, so say how many remain."""
     if not cloud.URL:
         return {"error": "the cloud copy is off: set BREWD_MONGO_URL in brewd.env (README step 4)"}

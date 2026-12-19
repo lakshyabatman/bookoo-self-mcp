@@ -6,7 +6,8 @@ the brew's current state is pushed in the background, once: a failure is logged,
 and the brew stays safe in SQLite. With BREWD_MONGO_URL unset, nothing is pushed.
 `brewd.py --reprocess` runs without the service, so it doesn't push: re-derived metrics reach the
 cloud with that brew's next change. A failed delete leaves the cloud copy behind.
-Library items (bean details, recipe steps) aren't part of a brew's document.
+Recipes and the bean/water/gear library are copied the same way, one document per item in
+`brewd.library`; only items that changed since this process last uploaded them are sent.
 """
 from __future__ import annotations
 
@@ -55,7 +56,27 @@ def _read_document(con: sqlite3.Connection, started_at: str) -> dict | None:
     return doc
 
 
-_brews = None
+def library_documents(con: sqlite3.Connection) -> dict[str, dict]:
+    """Every recipe, bean, water and piece of gear as its cloud document, by _id ("bean:<name>")."""
+    docs = {}
+    for table, kind in (("beans", "bean"), ("waters", "water"), ("gear", "gear")):
+        for r in con.execute(f"SELECT * FROM {table}"):
+            d = {k: v for k, v in dict(r).items() if v is not None and k != "id"}
+            if "kind" in d:
+                d["gear_kind"] = d.pop("kind")       # grinder, brewer...; "kind" is the item's type
+            docs[f"{kind}:{d['name']}"] = {"kind": kind, **d}
+    for r in con.execute("SELECT r.*, b.name AS brewer, g.name AS grinder, w.name AS water FROM recipes r "
+                         "LEFT JOIN gear b ON b.id = r.brewer_id LEFT JOIN gear g ON g.id = r.grinder_id "
+                         "LEFT JOIN waters w ON w.id = r.water_id"):
+        d = {k: v for k, v in db.row(r).items()
+             if v is not None and k not in ("id", "brewer_id", "grinder_id", "water_id")}
+        docs[f"recipe:{d['slug']}"] = {"kind": "recipe", **d}
+    for key, d in docs.items():
+        d.update(_id=key, schema_version=SCHEMA_VERSION)
+    return docs
+
+
+_db = None
 _lock = asyncio.Lock()      # one push at a time, so an older state of a brew never lands last
 _tasks: set[asyncio.Task] = set()
 _pending: set[str] = set()  # a brew already waiting needs no second push: it reads the latest state
@@ -63,13 +84,39 @@ _down_until = 0.0           # after a failure, skip pushes briefly instead of ti
 DOWN_S = 60
 
 
-def _collection():
-    global _brews
-    if _brews is None:
+_library_sent: dict[str, dict] = {}   # what this process last uploaded, so unchanged items stay put
+LIBRARY = "library"                   # the push key for the whole library
+
+
+def _database():
+    global _db
+    if _db is None:
         from pymongo import MongoClient      # only needed once the cloud copy is turned on
         # timeoutMS bounds the whole call, so a dead connection can't hold the lock for minutes
-        _brews = MongoClient(URL, timeoutMS=15_000)["brewd"]["brews"]
-    return _brews
+        _db = MongoClient(URL, timeoutMS=15_000)["brewd"]
+    return _db
+
+
+def _collection():
+    return _database()["brews"]
+
+
+def _library():
+    return _database()["library"]
+
+
+def _sync_library() -> int:
+    """Upload the library items that changed since the last upload; returns how many."""
+    with db.tx() as con:
+        docs = library_documents(con)
+    changed = [d for key, d in docs.items() if _library_sent.get(key) != d]
+    if changed:
+        from pymongo import ReplaceOne
+        synced_at = datetime.now(timezone.utc).isoformat()
+        _library().bulk_write([ReplaceOne({"_id": d["_id"]}, d | {"synced_at": synced_at}, upsert=True)
+                               for d in changed])
+        _library_sent.update((d["_id"], d) for d in changed)
+    return len(changed)
 
 
 def _sync(started_at: str) -> None:
@@ -88,17 +135,19 @@ def _sync(started_at: str) -> None:
             con.execute("UPDATE brews SET cloud_synced_at = ? WHERE started_at = ?", (synced_at, started_at))
 
 
-async def _push(started_at: str) -> None:
+async def _push(key: str) -> None:
     global _down_until
+    what = "the library" if key == LIBRARY else f"brew {key}"
     async with _lock:
-        _pending.discard(started_at)
+        _pending.discard(key)
         if time.monotonic() < _down_until:
-            log.warning("cloud copy of brew %s skipped: cloud unreachable a moment ago", started_at)
+            log.warning("cloud copy of %s skipped: cloud unreachable a moment ago", what)
             return
         try:
-            await asyncio.to_thread(_sync, started_at)
+            await asyncio.to_thread(_sync_library if key == LIBRARY else _sync,
+                                    *(() if key == LIBRARY else (key,)))
         except Exception as e:  # noqa: BLE001 — the cloud copy must never break saving a brew
-            log.warning("cloud copy of brew %s failed", started_at, exc_info=True)
+            log.warning("cloud copy of %s failed", what, exc_info=True)
             if _unreachable(e):
                 _down_until = time.monotonic() + DOWN_S
 
@@ -111,9 +160,16 @@ def find_brews(brew_id: int | None = None, started_at: str | None = None) -> lis
 
 
 async def sync_now(started_ats: list[str]) -> dict:
-    """Upload these brews now, in order; stop at the first sign the cloud is unreachable."""
+    """Upload the changed library items and these brews now, in order; stop at the first sign the
+    cloud is unreachable."""
     synced, failed = 0, []
     async with _lock:
+        try:
+            library = await asyncio.to_thread(_sync_library)
+        except Exception as e:  # noqa: BLE001 — report it, don't crash the tool
+            log.warning("cloud copy of the library failed", exc_info=True)
+            return {"library_synced": 0, "synced": 0,
+                    "failed": [{"library": True, "error": f"{type(e).__name__}: {e}"[:200]}]}
         for started_at in started_ats:
             try:
                 await asyncio.to_thread(_sync, started_at)
@@ -123,7 +179,7 @@ async def sync_now(started_ats: list[str]) -> dict:
                 failed.append({"started_at": started_at, "error": f"{type(e).__name__}: {e}"[:200]})
                 if _unreachable(e):
                     break
-    return {"synced": synced, "failed": failed}
+    return {"library_synced": library, "synced": synced, "failed": failed}
 
 
 def _unreachable(e: Exception) -> bool:
@@ -139,9 +195,19 @@ def _unreachable(e: Exception) -> bool:
 
 def push(started_at: str) -> None:
     """Copy a brew's current state to the cloud in the background. Call after any change."""
-    if not URL or started_at in _pending:
+    _schedule(started_at)
+
+
+def push_library() -> None:
+    """Copy library changes to the cloud in the background. Call after anything that can add or
+    edit a recipe, bean, water or gear (naming a new one anywhere creates it)."""
+    _schedule(LIBRARY)
+
+
+def _schedule(key: str) -> None:
+    if not URL or key in _pending:
         return
-    _pending.add(started_at)
-    t = asyncio.create_task(_push(started_at))
+    _pending.add(key)
+    t = asyncio.create_task(_push(key))
     _tasks.add(t)                       # the loop only keeps weak references to tasks
     t.add_done_callback(_tasks.discard)
