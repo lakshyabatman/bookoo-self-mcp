@@ -333,6 +333,20 @@ class FakeBrews:
         self.docs.pop(flt["_id"], None)
 
 
+class SearchableBrews(FakeBrews):
+    def find(self, flt):
+        hits = [d for k, d in self.docs.items() if all((k if f == "_id" else d.get(f)) == v
+                                                         for f, v in flt.items())]
+
+        class Cursor(list):
+            def sort(self, key, direction):
+                return Cursor(sorted(self, key=lambda d: d[key], reverse=direction < 0))
+
+            def limit(self, n):
+                return self[:n]
+        return Cursor(hits)
+
+
 async def _settle():
     import cloud
     await asyncio.gather(*cloud._tasks)
@@ -562,11 +576,7 @@ def test_get_brew_falls_back_to_the_cloud_copy(brewd, monkeypatch):
     import cloud
     import sim
 
-    class Brews(FakeBrews):
-        def find_one(self, flt, sort):
-            hits = [d for d in self.docs.values() if d["brew_id"] == flt["brew_id"]]
-            return max(hits, key=lambda d: d["synced_at"]) if hits else None
-    fake = Brews()
+    fake = SearchableBrews()
     monkeypatch.setattr(cloud, "URL", "mongodb://test")
     monkeypatch.setattr(cloud, "_collection", lambda: fake)
     started = "2026-12-02T09:00:00+00:00"
@@ -602,3 +612,27 @@ def test_get_brew_cloud_lookup_failure_is_reported(brewd, monkeypatch):
     assert "cloud lookup failed" in r["error"]
     monkeypatch.setattr(cloud, "URL", "")
     assert asyncio.run(brewd.get_brew(999)) == {"error": "no such brew"}
+
+
+def test_cloud_fallback_asks_when_an_id_was_reused(brewd, monkeypatch):
+    import cloud
+    import sim
+    fake = SearchableBrews()
+    monkeypatch.setattr(cloud, "URL", "mongodb://test")
+    monkeypatch.setattr(cloud, "_collection", lambda: fake)
+
+    async def flow():
+        for started in ("2026-12-01T09:00:00+00:00", "2026-12-02T09:00:00+00:00"):
+            await brewd.on_brew(started, sim.run_session("espresso")[1])
+            await _settle()
+            bid = (await brewd.get_brew(curve_points=0))["id"]
+            kept = dict(fake.docs[started])
+            await brewd.delete_brew(bid)               # the next brew reuses the freed id
+            await _settle()
+            fake.docs[started] = kept                  # but the cloud copy outlived it
+        r = await brewd.get_brew(bid)
+        assert [c["started_at"] for c in r["candidates"]] == ["2026-12-02T09:00:00+00:00",
+                                                              "2026-12-01T09:00:00+00:00"]
+        picked = await brewd.get_brew(started_at="2026-12-01T09:00:00+00:00", curve_points=0)
+        assert picked["source"] == "cloud" and picked["started_at"] == "2026-12-01T09:00:00+00:00"
+    asyncio.run(flow())

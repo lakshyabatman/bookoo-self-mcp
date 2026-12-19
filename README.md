@@ -147,6 +147,6 @@ journalctl -u brewd -n 100         # logs
 ~/brewd/.venv/bin/python ~/brewd/brewd.py --reprocess   # re-run phase detection after improving phases.py
 sqlite3 ~/brewd/brews.db 'select id, started_at, method, metrics from brews order by id desc limit 5'
 ```
-Backups: each brew is copied to Azure DocumentDB (step 4); there is no local backup any more,
-so old files in `~/brewd/backups/` can be deleted. The token lives in `~/brewd/brewd.env`.
+Backups: each brew is copied to Azure DocumentDB (step 4); there is no local backup any more, so
+without step 4 nothing is backed up, and recipes and the bean/water/gear library aren't yet. The token lives in `~/brewd/brewd.env`.
 Rotate it by editing the file, restarting, and updating the header in Claude.
