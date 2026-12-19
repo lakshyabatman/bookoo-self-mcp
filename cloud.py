@@ -103,6 +103,11 @@ async def _push(started_at: str) -> None:
                 _down_until = time.monotonic() + DOWN_S
 
 
+def find_brew(brew_id: int) -> dict | None:
+    """The cloud copy of a brew by its local id; the newest if a rebuilt database reused the id."""
+    return _collection().find_one({"brew_id": brew_id}, sort=[("synced_at", -1)])
+
+
 async def sync_now(started_ats: list[str]) -> dict:
     """Upload these brews now, in order; stop at the first sign the cloud is unreachable."""
     synced, failed = 0, []

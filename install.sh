@@ -51,10 +51,8 @@ RestartSec=5
 WantedBy=multi-user.target
 EOF
 
-echo "==> nightly backup (keeps 14 days)"
-mkdir -p "$DIR/backups"
-CRON="15 3 * * * sqlite3 $DIR/brews.db \".backup '$DIR/backups/brews-\$(date +\\%F).db'\" && find $DIR/backups -name 'brews-*.db' -mtime +14 -delete"
-( crontab -l 2>/dev/null | grep -v 'brews.db' ; echo "$CRON" ) | crontab -
+echo "==> removing the old nightly local backup (brews are copied to the cloud instead, README step 4)"
+( crontab -l 2>/dev/null | grep -v 'brews.db' || true ) | crontab -
 
 sudo systemctl daemon-reload
 sudo systemctl enable --now brewd

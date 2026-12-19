@@ -401,29 +401,55 @@ async def list_brews(limit: int = 15, since: str | None = None, method: str | No
     return rows
 
 
+def _with_curve(d: dict, s: list, curve_points: int) -> dict:
+    if sus := ph.suspects(s):
+        d["suspects"] = sus                # offer clean_brew; nothing is changed until asked
+    if excl := excluded_ranges(d):
+        d["excluded_ranges"] = excl
+    if curve_points > 0:
+        step = max(1, len(s) // curve_points)
+        d["curve"] = [[round(t, 1), w, f] for t, w, f in s[::step]]
+        d["curve_columns"] = ["t_s", "weight_g", "flow_gps"]
+    return d
+
+
+def _from_cloud(doc: dict, curve_points: int) -> dict:
+    """A cloud document in get_brew's shape, for a brew that's no longer in SQLite."""
+    raw = doc.pop("samples")
+    d = brew_out({**doc, "id": doc["brew_id"], "started_at": doc.pop("_id")})
+    d["source"] = "cloud"
+    d["phases"] = [{k: p.get(k) for k in ("kind", "start_ms", "end_ms", "water_g", "avg_flow_gps")}
+                   for p in d.get("phases", [])]
+    drop = excluded_ranges(d)
+    s = [[t / 1000, w, f] for t, w, f in zip(raw["t_ms"], raw["weight_g"], raw["flow_gps"])
+         if not any(x["from_ms"] <= t <= x["to_ms"] for x in drop)]
+    return _with_curve(d, s, curve_points)
+
+
 @mcp.tool()
 async def get_brew(brew_id: int | None = None, curve_points: int = 30) -> dict:
     """One brew in full: metrics, phases, recipe adherence and a downsampled weight curve.
     Omit brew_id for the latest brew. cloud_synced_at, when present, is when the cloud copy was
-    last brought up to date; null means it isn't uploaded or has changed since."""
+    last brought up to date; null means it isn't uploaded or has changed since. A brew_id that's
+    no longer on the Pi is read from the cloud copy, marked source: "cloud"; the other tools only
+    see brews on the Pi."""
     with db.tx() as con:
         r = con.execute(db.BREW_SELECT + (" WHERE b.id = ?" if brew_id else " ORDER BY b.started_at DESC LIMIT 1"),
                         (brew_id,) if brew_id else ()).fetchone()
-        if not r:
-            return {"error": "no such brew"}
-        d = brew_out(db.row(r))
-        d["phases"] = [{k: p[k] for k in ("kind", "start_ms", "end_ms", "water_g", "avg_flow_gps")}
-                       for p in con.execute("SELECT * FROM phases WHERE brew_id = ? ORDER BY seq", (r["id"],))]
-        s = _samples(con, r["id"], d)
-        if sus := ph.suspects(s):
-            d["suspects"] = sus            # offer clean_brew; nothing is changed until asked
-        if excl := excluded_ranges(d):
-            d["excluded_ranges"] = excl
-        if curve_points > 0:
-            step = max(1, len(s) // curve_points)
-            d["curve"] = [[round(t, 1), w, f] for t, w, f in s[::step]]
-            d["curve_columns"] = ["t_s", "weight_g", "flow_gps"]
-    return d
+        if r:
+            d = brew_out(db.row(r))
+            d["phases"] = [{k: p[k] for k in ("kind", "start_ms", "end_ms", "water_g", "avg_flow_gps")}
+                           for p in con.execute("SELECT * FROM phases WHERE brew_id = ? ORDER BY seq", (r["id"],))]
+            return _with_curve(d, _samples(con, r["id"], d), curve_points)
+    if brew_id and cloud.URL:
+        try:
+            doc = await asyncio.to_thread(cloud.find_brew, brew_id)
+        except Exception as e:  # noqa: BLE001 — report it like a missing brew, with the reason
+            log.warning("cloud lookup of brew %s failed", brew_id, exc_info=True)
+            return {"error": f"no brew {brew_id} on the Pi, and the cloud lookup failed: {type(e).__name__}"}
+        if doc:
+            return _from_cloud(doc, curve_points)
+    return {"error": "no such brew"}
 
 
 @mcp.tool()

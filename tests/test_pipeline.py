@@ -556,3 +556,49 @@ def test_sync_to_cloud_stops_when_offline(brewd, monkeypatch):
     r = asyncio.run(brewd.sync_to_cloud())
     assert len(calls) == 1 and r["synced"] == 0 and r["remaining"] == 3
     assert "ServerSelectionTimeoutError" in r["failed"][0]["error"]
+
+
+def test_get_brew_falls_back_to_the_cloud_copy(brewd, monkeypatch):
+    import cloud
+    import sim
+
+    class Brews(FakeBrews):
+        def find_one(self, flt, sort):
+            hits = [d for d in self.docs.values() if d["brew_id"] == flt["brew_id"]]
+            return max(hits, key=lambda d: d["synced_at"]) if hits else None
+    fake = Brews()
+    monkeypatch.setattr(cloud, "URL", "mongodb://test")
+    monkeypatch.setattr(cloud, "_collection", lambda: fake)
+    started = "2026-12-02T09:00:00+00:00"
+
+    async def flow():
+        await brewd.on_brew(started, sim.with_spike(sim.run_session("v60")[1], 150))
+        await _settle()
+        bid = (await brewd.get_brew(curve_points=0))["id"]
+        await brewd.clean_brew(bid, auto=True)
+        await _settle()
+        local = await brewd.get_brew(bid)
+        kept = dict(fake.docs[started])
+        await brewd.delete_brew(bid)                     # gone locally and, here, from the cloud
+        await _settle()
+        assert (await brewd.get_brew(bid)) == {"error": "no such brew"}
+        fake.docs[started] = kept                        # a cloud copy outlives the local brew
+        remote = await brewd.get_brew(bid)
+        assert remote["source"] == "cloud" and remote["id"] == bid
+        for k in ("method", "metrics", "phases", "excluded_ranges", "curve", "started_local"):
+            assert remote[k] == local[k], k
+        assert "suspects" not in remote                  # exclusions applied as on the Pi
+    asyncio.run(flow())
+
+
+def test_get_brew_cloud_lookup_failure_is_reported(brewd, monkeypatch):
+    import cloud
+
+    def offline():
+        raise ConnectionError("no route to host")
+    monkeypatch.setattr(cloud, "URL", "mongodb://test")
+    monkeypatch.setattr(cloud, "_collection", offline)
+    r = asyncio.run(brewd.get_brew(999))
+    assert "cloud lookup failed" in r["error"]
+    monkeypatch.setattr(cloud, "URL", "")
+    assert asyncio.run(brewd.get_brew(999)) == {"error": "no such brew"}
