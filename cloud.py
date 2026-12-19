@@ -98,8 +98,10 @@ async def _push(started_at: str) -> None:
         try:
             await asyncio.to_thread(_sync, started_at)
         except Exception as e:  # noqa: BLE001 — the cloud copy must never break saving a brew
-            from pymongo.errors import ConnectionFailure, ExecutionTimeout
-            if isinstance(e, (ConnectionFailure, ExecutionTimeout)):     # unreachable, not one bad doc
+            from pymongo.errors import ConfigurationError, ConnectionFailure, ExecutionTimeout
+            # unreachable, not one bad doc; offline, a mongodb+srv URL fails its DNS lookup as a
+            # ConfigurationError
+            if isinstance(e, (ConfigurationError, ConnectionFailure, ExecutionTimeout)):
                 _down_until = time.monotonic() + DOWN_S
             log.warning("cloud copy of brew %s failed", started_at, exc_info=True)
 

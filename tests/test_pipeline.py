@@ -416,14 +416,15 @@ def test_wrapped_pushes_the_brews_it_rederives(brewd, monkeypatch):
     assert fake.docs[started]["detector_version"] == brewd.ph.DETECTOR_VERSION
 
 
-def test_offline_cloud_is_skipped_not_waited_on(brewd, monkeypatch):
+@pytest.mark.parametrize("error", ["ServerSelectionTimeoutError", "ConfigurationError"])
+def test_offline_cloud_is_skipped_not_waited_on(brewd, monkeypatch, error):
+    import pymongo.errors
     import cloud
     calls = []
 
     def offline(started_at):
-        from pymongo.errors import ServerSelectionTimeoutError
         calls.append(started_at)
-        raise ServerSelectionTimeoutError("no route to host")
+        raise getattr(pymongo.errors, error)("no route to host / DNS lookup failed")
     monkeypatch.setattr(cloud, "URL", "mongodb://test")
     monkeypatch.setattr(cloud, "_sync", offline)
 
