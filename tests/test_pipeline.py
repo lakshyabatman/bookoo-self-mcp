@@ -508,3 +508,13 @@ def test_init_adds_the_synced_column_to_old_databases(tmp_path, monkeypatch):
     db.init(); db.init()                                           # idempotent across restarts
     r = db.connect().execute("SELECT cloud_synced_at FROM brews").fetchone()
     assert r["cloud_synced_at"] is None
+
+
+def test_only_outages_pause_pushes():
+    import pymongo.errors as pe
+    import cloud
+    assert cloud._unreachable(pe.ServerSelectionTimeoutError("x"))
+    assert cloud._unreachable(pe.ConfigurationError("DNS query name does not exist"))
+    assert not cloud._unreachable(pe.InvalidURI("bad password characters"))
+    assert not cloud._unreachable(ModuleNotFoundError("pymongo"))
+    assert not cloud._unreachable(ValueError("document too large"))

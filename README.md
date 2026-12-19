@@ -78,7 +78,8 @@ and the Pi's public IP (`curl -s https://ifconfig.me` on the Pi).
 5. **Review + create** → **Create** (a few minutes).
 
 **Connect brewd:**
-1. Cluster → **Connection strings** → copy the URI and put your password in place of `<password>`.
+1. Cluster → **Connection strings** → copy the URI and put your password in place of `<password>`,
+   URL-encoded if it has symbols: `python3 -c 'import sys,urllib.parse;print(urllib.parse.quote_plus(sys.argv[1]))' '<password>'`.
 2. Add it to `~/brewd/brewd.env`:
    `BREWD_MONGO_URL=mongodb+srv://<user>:<password>@<cluster>.global.mongocluster.cosmos.azure.com/?tls=true&authMechanism=SCRAM-SHA-256&retrywrites=false&maxIdleTimeMS=120000`
 3. Update `~/brewd` to this version the way you installed it (unzip the new `brewd.zip` over it, or

@@ -93,17 +93,25 @@ async def _push(started_at: str) -> None:
     async with _lock:
         _pending.discard(started_at)
         if time.monotonic() < _down_until:
-            log.warning("cloud copy of brew %s skipped: cloud unreachable", started_at)
+            log.warning("cloud copy of brew %s skipped: cloud unreachable a moment ago", started_at)
             return
         try:
             await asyncio.to_thread(_sync, started_at)
         except Exception as e:  # noqa: BLE001 — the cloud copy must never break saving a brew
-            from pymongo.errors import ConfigurationError, ConnectionFailure, ExecutionTimeout
-            # unreachable, not one bad doc; offline, a mongodb+srv URL fails its DNS lookup as a
-            # ConfigurationError
-            if isinstance(e, (ConfigurationError, ConnectionFailure, ExecutionTimeout)):
-                _down_until = time.monotonic() + DOWN_S
             log.warning("cloud copy of brew %s failed", started_at, exc_info=True)
+            if _unreachable(e):
+                _down_until = time.monotonic() + DOWN_S
+
+
+def _unreachable(e: Exception) -> bool:
+    """A network outage, as opposed to one bad document or a malformed URL."""
+    try:
+        from pymongo.errors import ConfigurationError, ConnectionFailure, ExecutionTimeout, InvalidURI
+    except ImportError:
+        return False
+    # offline, a mongodb+srv URL fails its DNS lookup as a ConfigurationError
+    return (isinstance(e, (ConnectionFailure, ExecutionTimeout))
+            or (isinstance(e, ConfigurationError) and not isinstance(e, InvalidURI)))
 
 
 def push(started_at: str) -> None:
