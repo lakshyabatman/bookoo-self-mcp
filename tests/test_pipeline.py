@@ -520,3 +520,39 @@ def test_only_outages_pause_pushes():
     assert not cloud._unreachable(pe.InvalidURI("bad password characters"))
     assert not cloud._unreachable(ModuleNotFoundError("pymongo"))
     assert not cloud._unreachable(ValueError("document too large"))
+
+
+def test_sync_to_cloud_uploads_what_is_unsynced(brewd, monkeypatch):
+    import cloud
+    import sim
+    fake = FakeBrews()
+    for i in range(3):                                            # saved before the cloud was set up
+        brewd.save_brew(f"2026-12-0{i + 1}T09:00:00+00:00", sim.run_session("espresso")[1])
+    assert "error" in asyncio.run(brewd.sync_to_cloud())          # cloud off
+    monkeypatch.setattr(cloud, "URL", "mongodb://test")
+    monkeypatch.setattr(cloud, "_collection", lambda: fake)
+
+    async def flow():
+        r = await brewd.sync_to_cloud(limit=2)
+        assert r == {"synced": 2, "failed": [], "remaining": 1}
+        assert sorted(fake.docs) == ["2026-12-01T09:00:00+00:00", "2026-12-02T09:00:00+00:00"]
+        assert (await brewd.sync_to_cloud())["remaining"] == 0
+    asyncio.run(flow())
+
+
+def test_sync_to_cloud_stops_when_offline(brewd, monkeypatch):
+    import pymongo.errors
+    import cloud
+    import sim
+    calls = []
+
+    def offline(started_at):
+        calls.append(started_at)
+        raise pymongo.errors.ServerSelectionTimeoutError("no route to host")
+    for i in range(3):
+        brewd.save_brew(f"2026-12-0{i + 1}T09:00:00+00:00", sim.run_session("espresso")[1])
+    monkeypatch.setattr(cloud, "URL", "mongodb://test")
+    monkeypatch.setattr(cloud, "_sync", offline)
+    r = asyncio.run(brewd.sync_to_cloud())
+    assert len(calls) == 1 and r["synced"] == 0 and r["remaining"] == 3
+    assert "ServerSelectionTimeoutError" in r["failed"][0]["error"]

@@ -612,6 +612,23 @@ async def brew_wrapped(period: Literal["1m", "3m", "1y"] = "1m") -> dict:
     return out
 
 
+@mcp.tool()
+async def sync_to_cloud(limit: int = 50) -> dict:
+    """Upload brews whose cloud copy is missing or out of date (cloud_synced_at null), oldest
+    first, up to `limit`. Only call it when the user asks to sync or back up to the cloud. Brews
+    saved before the cloud copy was set up count as not synced, so say how many remain."""
+    if not cloud.URL:
+        return {"error": "the cloud copy is off: set BREWD_MONGO_URL in brewd.env (README step 4)"}
+    q = "FROM brews WHERE cloud_synced_at IS NULL"
+    with db.tx() as con:
+        todo = [r["started_at"] for r in con.execute(
+            f"SELECT started_at {q} ORDER BY started_at LIMIT ?", (max(1, limit),))]
+    out = await cloud.sync_now(todo)
+    with db.tx() as con:
+        out["remaining"] = con.execute(f"SELECT count(*) c {q}").fetchone()["c"]
+    return out
+
+
 @mcp.custom_route("/health", methods=["GET"])
 async def health(_: Request) -> JSONResponse:
     return JSONResponse({"ok": True, "scale_connected": scale.connected})

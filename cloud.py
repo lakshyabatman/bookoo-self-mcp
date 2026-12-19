@@ -103,6 +103,22 @@ async def _push(started_at: str) -> None:
                 _down_until = time.monotonic() + DOWN_S
 
 
+async def sync_now(started_ats: list[str]) -> dict:
+    """Upload these brews now, in order; stop at the first sign the cloud is unreachable."""
+    synced, failed = 0, []
+    async with _lock:
+        for started_at in started_ats:
+            try:
+                await asyncio.to_thread(_sync, started_at)
+                synced += 1
+            except Exception as e:  # noqa: BLE001 — report it, don't crash the tool
+                log.warning("cloud copy of brew %s failed", started_at, exc_info=True)
+                failed.append({"started_at": started_at, "error": f"{type(e).__name__}: {e}"[:200]})
+                if _unreachable(e):
+                    break
+    return {"synced": synced, "failed": failed}
+
+
 def _unreachable(e: Exception) -> bool:
     """A network outage, as opposed to one bad document or a malformed URL."""
     try:

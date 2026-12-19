@@ -89,7 +89,9 @@ and the Pi's public IP (`curl -s https://ifconfig.me` on the Pi).
 Brew once and check the brew appears in the cluster's **Data Explorer**. If it doesn't,
 `journalctl -u brewd | grep "cloud copy"` shows why. A changed home IP shows up as a timeout there:
 update the firewall rule. While the cloud is unreachable, uploads are skipped for a minute at a time
-rather than retried, and a brew deleted then keeps its cloud copy. A free cluster pauses after 60
+rather than retried, and a brew deleted then keeps its cloud copy. `get_brew`/`list_brews` show
+`cloud_synced_at` (null = not uploaded or changed since); ask Claude to *"sync my brews to the
+cloud"* to upload those, including brews from before this was set up. A free cluster pauses after 60
 days with no activity.
 
 ## Daily use (just talk to Claude)
@@ -131,7 +133,7 @@ changed with the button on the scale — there's no Bluetooth command for it.
 `scale_status` · `arm_brew` · `disarm` · `scale_command` · `scale_setting` · `clean_brew` ·
 `delete_brew` · `save_recipe` ·
 `list_recipes` · `save_library_item` (bean/water/gear) · `list_library` · `list_brews` ·
-`get_brew` · `annotate_brew` · `brew_stats`
+`get_brew` · `annotate_brew` · `brew_stats` · `sync_to_cloud`
 
 ## Ops
 
