@@ -594,7 +594,8 @@ def test_get_brew_falls_back_to_the_cloud_copy(brewd, monkeypatch):
         assert (await brewd.get_brew(bid)) == {"error": "no such brew"}
         fake.docs[started] = kept                        # a cloud copy outlives the local brew
         remote = await brewd.get_brew(bid)
-        assert remote["source"] == "cloud" and remote["id"] == bid
+        assert remote["source"] == "cloud" and remote["former_id"] == bid and "id" not in remote
+        assert remote["synced_at"] and "cloud_synced_at" not in remote
         for k in ("method", "metrics", "phases", "excluded_ranges", "curve", "started_local"):
             assert remote[k] == local[k], k
         assert "suspects" not in remote                  # exclusions applied as on the Pi
@@ -610,6 +611,10 @@ def test_get_brew_cloud_lookup_failure_is_reported(brewd, monkeypatch):
     monkeypatch.setattr(cloud, "_collection", offline)
     r = asyncio.run(brewd.get_brew(999))
     assert "cloud lookup failed" in r["error"]
+    fake = SearchableBrews()
+    fake.docs["2026-12-01T09:00:00+00:00"] = {"brew_id": 999}       # edited by hand: no samples
+    monkeypatch.setattr(cloud, "_collection", lambda: fake)
+    assert "cloud lookup failed" in asyncio.run(brewd.get_brew(999))["error"]
     monkeypatch.setattr(cloud, "URL", "")
     assert asyncio.run(brewd.get_brew(999)) == {"error": "no such brew"}
 

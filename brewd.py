@@ -416,8 +416,10 @@ def _with_curve(d: dict, s: list, curve_points: int) -> dict:
 def _from_cloud(doc: dict, curve_points: int) -> dict:
     """A cloud document in get_brew's shape, for a brew that's no longer in SQLite."""
     raw = doc.pop("samples")
-    d = brew_out({**doc, "id": doc["brew_id"], "started_at": doc.pop("_id")})
-    d["source"] = "cloud"
+    d = brew_out({**doc, "started_at": doc.pop("_id")})
+    # its old local id may belong to another brew by now, so no tool should act on it
+    d.update(source="cloud", former_id=doc["brew_id"])
+    d.pop("cloud_synced_at", None)              # a Pi-side flag; synced_at says how fresh this is
     d["phases"] = [{k: p.get(k) for k in ("kind", "start_ms", "end_ms", "water_g", "avg_flow_gps")}
                    for p in d.get("phases", [])]
     drop = excluded_ranges(d)
@@ -432,7 +434,8 @@ async def get_brew(brew_id: int | None = None, curve_points: int = 30,
     """One brew in full: metrics, phases, recipe adherence and a downsampled weight curve.
     Omit brew_id for the latest brew. cloud_synced_at, when present, is when the cloud copy was
     last brought up to date; null means it isn't uploaded or has changed since. A brew_id that's
-    no longer on the Pi is read from the cloud copy, marked source: "cloud"; if several cloud
+    no longer on the Pi is read from the cloud copy, marked source: "cloud" with its old id as
+    former_id (read-only: other tools can't act on it, and that id may now be another brew); if several cloud
     brews share that id, their started_at values come back as candidates — call again with
     started_at to pick one. The other tools only see brews on the Pi."""
     where, args = ((" WHERE b.started_at = ?", (started_at,)) if started_at else
@@ -456,17 +459,17 @@ async def _get_cloud_brew(curve_points: int, **key) -> dict:
         return {"error": "no such brew"}
     try:
         docs = await asyncio.to_thread(cloud.find_brews, **key)
-    except Exception as e:  # noqa: BLE001 — report it like a missing brew, with the reason
+        if not docs:
+            return {"error": "no such brew"}
+        if len(docs) > 1:
+            return {"error": f"several cloud brews had id {key.get('brew_id')}; pass started_at to pick one",
+                    "candidates": [{"started_at": d["_id"], "started_local": local(d["_id"]),
+                                    "method": d.get("method"), "final_weight_g": d.get("final_weight_g")}
+                                   for d in docs]}
+        return _from_cloud(docs[0], curve_points)
+    except Exception as e:  # noqa: BLE001 — unreachable, or a document not in the expected shape
         log.warning("cloud lookup of brew %s failed", key, exc_info=True)
         return {"error": f"not on the Pi, and the cloud lookup failed: {type(e).__name__}"}
-    if not docs:
-        return {"error": "no such brew"}
-    if len(docs) > 1:
-        return {"error": f"several cloud brews had id {key.get('brew_id')}; pass started_at to pick one",
-                "candidates": [{"started_at": d["_id"], "started_local": local(d["_id"]),
-                                "method": d.get("method"), "final_weight_g": d.get("final_weight_g")}
-                               for d in docs]}
-    return _from_cloud(docs[0], curve_points)
 
 
 @mcp.tool()
