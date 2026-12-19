@@ -474,6 +474,8 @@ def test_synced_flag_tracks_the_cloud_copy(brewd, monkeypatch):
         await brewd.annotate_brew(b["id"], rating=3)
         await _settle()
         assert (await brewd.get_brew(curve_points=0))["cloud_synced_at"]
+        monkeypatch.setattr(cloud, "URL", "")
+        assert "cloud_synced_at" not in await brewd.get_brew(curve_points=0)
     asyncio.run(flow())
 
 

@@ -181,6 +181,8 @@ def brew_out(d: dict) -> dict:
     d["started_local"] = local(d.get("started_at"))
     if cloud.URL:
         d.setdefault("cloud_synced_at", None)    # null: not in the cloud yet, or changed since
+    else:
+        d.pop("cloud_synced_at", None)           # says nothing while the cloud copy is off
     out = d.get("metrics", {}).get("yield_g") or d.get("metrics", {}).get("total_water_g")
     if d.get("dose_g") and out:
         d["ratio"] = f"1:{out / d['dose_g']:.2f}"
