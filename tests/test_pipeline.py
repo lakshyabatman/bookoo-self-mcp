@@ -18,6 +18,8 @@ def brewd(tmp_path, monkeypatch):
     import db
     monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "test.db"))
     db.init()
+    import cloud
+    monkeypatch.setattr(cloud, "_down_until", 0.0)           # no outage carried between tests
     import brewd as b
     return b
 
@@ -316,3 +318,241 @@ def test_brew_document_is_self_contained(brewd):
     assert doc["samples"]["t_ms"] == sorted(doc["samples"]["t_ms"])
     json.dumps(doc)                                              # plain types only
 
+
+
+class FakeBrews:
+    """Stands in for the DocumentDB collection."""
+    def __init__(self):
+        self.docs = {}
+
+    def replace_one(self, flt, doc, upsert):
+        assert upsert
+        self.docs[flt["_id"]] = doc
+
+    def delete_one(self, flt):
+        self.docs.pop(flt["_id"], None)
+
+
+async def _settle():
+    import cloud
+    await asyncio.gather(*cloud._tasks)
+
+
+def test_cloud_copy_follows_save_edit_and_delete(brewd, monkeypatch):
+    import cloud
+    import sim
+    fake = FakeBrews()
+    monkeypatch.setattr(cloud, "URL", "mongodb://test")
+    monkeypatch.setattr(cloud, "_collection", lambda: fake)
+    started = "2026-12-02T09:00:00+00:00"
+
+    async def flow():
+        await brewd.on_brew(started, sim.with_spike(sim.run_session("v60")[1], 150))
+        await _settle()
+        doc = fake.docs[started]
+        assert doc["brew_id"] and doc["synced_at"] and "params" not in doc
+        await brewd.annotate_brew(doc["brew_id"], rating=5)
+        await _settle()
+        assert fake.docs[started]["rating"] == 5
+        await brewd.clean_brew(doc["brew_id"], auto=True)
+        await _settle()
+        assert fake.docs[started]["params"]["excluded_ranges"]
+        await brewd.delete_brew(doc["brew_id"])
+        await _settle()
+        assert started not in fake.docs
+
+    asyncio.run(flow())
+
+
+def test_cloud_failure_never_breaks_saving(brewd, monkeypatch, caplog):
+    import cloud
+    import db
+    import sim
+
+    def offline():
+        raise ConnectionError("no route to host")
+    monkeypatch.setattr(cloud, "URL", "mongodb://test")
+    monkeypatch.setattr(cloud, "_collection", offline)
+    started = "2026-12-02T09:00:00+00:00"
+
+    async def flow():
+        await brewd.on_brew(started, sim.run_session("espresso")[1])
+        await _settle()
+    asyncio.run(flow())
+    assert db.connect().execute("SELECT count(*) FROM brews WHERE started_at = ?", (started,)).fetchone()[0] == 1
+    assert "cloud copy of brew" in caplog.text
+
+
+def test_no_cloud_url_pushes_nothing(brewd, monkeypatch):
+    import cloud
+    import sim
+    monkeypatch.setattr(cloud, "URL", "")
+    monkeypatch.setattr(cloud, "_collection", lambda: pytest.fail("cloud used without a URL"))
+
+    async def flow():
+        await brewd.on_brew("2026-12-02T09:00:00+00:00", sim.run_session("espresso")[1])
+        assert not cloud._tasks
+    asyncio.run(flow())
+
+
+def test_wrapped_pushes_the_brews_it_rederives(brewd, monkeypatch):
+    import cloud
+    import db
+    import sim
+    from datetime import datetime, timedelta, timezone
+    fake = FakeBrews()
+    monkeypatch.setattr(cloud, "URL", "mongodb://test")
+    monkeypatch.setattr(cloud, "_collection", lambda: fake)
+    started = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+    bid = brewd.save_brew(started, sim.run_session("v60")[1])          # saved without a push
+    with db.tx() as con:
+        con.execute("UPDATE brews SET detector_version = 0 WHERE id = ?", (bid,))
+
+    async def flow():
+        out = await brewd.brew_wrapped("1m")
+        await _settle()
+        assert out["validation"]["reprocessed"] == [bid]
+    asyncio.run(flow())
+    assert fake.docs[started]["detector_version"] == brewd.ph.DETECTOR_VERSION
+
+
+@pytest.mark.parametrize("error", ["ServerSelectionTimeoutError", "ConfigurationError"])
+def test_offline_cloud_is_skipped_not_waited_on(brewd, monkeypatch, error):
+    import pymongo.errors
+    import cloud
+    calls = []
+
+    def offline(started_at):
+        calls.append(started_at)
+        raise getattr(pymongo.errors, error)("no route to host / DNS lookup failed")
+    monkeypatch.setattr(cloud, "URL", "mongodb://test")
+    monkeypatch.setattr(cloud, "_sync", offline)
+
+    async def flow():
+        cloud.push("a"); cloud.push("a"); cloud.push("b")         # the repeat is merged
+        await _settle()
+    asyncio.run(flow())
+    assert calls == ["a"]                                          # "b" skipped, not timed out
+
+
+def test_one_bad_document_does_not_stop_the_rest(brewd, monkeypatch):
+    import cloud
+    calls = []
+
+    def bad_then_fine(started_at):
+        calls.append(started_at)
+        if started_at == "a":
+            raise ValueError("document too large")
+    monkeypatch.setattr(cloud, "URL", "mongodb://test")
+    monkeypatch.setattr(cloud, "_sync", bad_then_fine)
+
+    async def flow():
+        cloud.push("a"); cloud.push("b")
+        await _settle()
+    asyncio.run(flow())
+    assert calls == ["a", "b"]
+
+
+def test_synced_flag_tracks_the_cloud_copy(brewd, monkeypatch):
+    import cloud
+    import db
+    import sim
+    fake = FakeBrews()
+    monkeypatch.setattr(cloud, "URL", "mongodb://test")
+    monkeypatch.setattr(cloud, "_collection", lambda: fake)
+    started = "2026-12-02T09:00:00+00:00"
+
+    async def flow():
+        await brewd.on_brew(started, sim.run_session("v60")[1])
+        await _settle()
+        b = await brewd.get_brew(curve_points=0)
+        assert b["cloud_synced_at"] == fake.docs[started]["synced_at"]
+        assert "cloud_synced_at" not in fake.docs[started]        # local bookkeeping only
+        assert (await brewd.list_brews())[0]["cloud_synced_at"]
+        brewd.reprocess(b["id"])                                  # a change with no push...
+        assert (await brewd.get_brew(curve_points=0))["cloud_synced_at"] is None   # ...shows
+        await brewd.annotate_brew(b["id"], rating=3)
+        await _settle()
+        assert (await brewd.get_brew(curve_points=0))["cloud_synced_at"]
+        monkeypatch.setattr(cloud, "URL", "")
+        assert "cloud_synced_at" not in await brewd.get_brew(curve_points=0)
+    asyncio.run(flow())
+
+
+def test_a_change_during_upload_leaves_the_brew_unsynced(brewd, monkeypatch):
+    import cloud
+    import db
+    import sim
+    started = "2026-12-02T09:00:00+00:00"
+    bid = brewd.save_brew(started, sim.run_session("v60")[1])
+
+    class EditedMidUpload(FakeBrews):
+        def replace_one(self, flt, doc, upsert):
+            super().replace_one(flt, doc, upsert)
+            with db.tx() as con:                                   # an annotate lands meanwhile
+                con.execute("UPDATE brews SET rating = 2 WHERE id = ?", (bid,))
+    monkeypatch.setattr(cloud, "_collection", lambda: EditedMidUpload())
+    cloud._sync(started)
+    with db.tx() as con:
+        assert con.execute("SELECT cloud_synced_at FROM brews WHERE id = ?", (bid,)).fetchone()[0] is None
+
+
+def test_init_adds_the_synced_column_to_old_databases(tmp_path, monkeypatch):
+    import sqlite3
+    import db
+    path = str(tmp_path / "old.db")
+    con = sqlite3.connect(path)
+    con.executescript(db.SCHEMA.replace(",\n  cloud_synced_at TEXT)", ")"))
+    con.execute("INSERT INTO brews (started_at) VALUES ('2026-01-01T00:00:00+00:00')")
+    assert "cloud_synced_at" not in {r[1] for r in con.execute("PRAGMA table_info(brews)")}
+    con.commit(); con.close()
+    monkeypatch.setattr(db, "DB_PATH", path)
+    db.init(); db.init()                                           # idempotent across restarts
+    r = db.connect().execute("SELECT cloud_synced_at FROM brews").fetchone()
+    assert r["cloud_synced_at"] is None
+
+
+def test_only_outages_pause_pushes():
+    import pymongo.errors as pe
+    import cloud
+    assert cloud._unreachable(pe.ServerSelectionTimeoutError("x"))
+    assert cloud._unreachable(pe.ConfigurationError("DNS query name does not exist"))
+    assert not cloud._unreachable(pe.InvalidURI("bad password characters"))
+    assert not cloud._unreachable(ModuleNotFoundError("pymongo"))
+    assert not cloud._unreachable(ValueError("document too large"))
+
+
+def test_sync_to_cloud_uploads_what_is_unsynced(brewd, monkeypatch):
+    import cloud
+    import sim
+    fake = FakeBrews()
+    for i in range(3):                                            # saved before the cloud was set up
+        brewd.save_brew(f"2026-12-0{i + 1}T09:00:00+00:00", sim.run_session("espresso")[1])
+    assert "error" in asyncio.run(brewd.sync_to_cloud())          # cloud off
+    monkeypatch.setattr(cloud, "URL", "mongodb://test")
+    monkeypatch.setattr(cloud, "_collection", lambda: fake)
+
+    async def flow():
+        r = await brewd.sync_to_cloud(limit=2)
+        assert r == {"synced": 2, "failed": [], "remaining": 1}
+        assert sorted(fake.docs) == ["2026-12-01T09:00:00+00:00", "2026-12-02T09:00:00+00:00"]
+        assert (await brewd.sync_to_cloud())["remaining"] == 0
+    asyncio.run(flow())
+
+
+def test_sync_to_cloud_stops_when_offline(brewd, monkeypatch):
+    import pymongo.errors
+    import cloud
+    import sim
+    calls = []
+
+    def offline(started_at):
+        calls.append(started_at)
+        raise pymongo.errors.ServerSelectionTimeoutError("no route to host")
+    for i in range(3):
+        brewd.save_brew(f"2026-12-0{i + 1}T09:00:00+00:00", sim.run_session("espresso")[1])
+    monkeypatch.setattr(cloud, "URL", "mongodb://test")
+    monkeypatch.setattr(cloud, "_sync", offline)
+    r = asyncio.run(brewd.sync_to_cloud())
+    assert len(calls) == 1 and r["synced"] == 0 and r["remaining"] == 3
+    assert "ServerSelectionTimeoutError" in r["failed"][0]["error"]

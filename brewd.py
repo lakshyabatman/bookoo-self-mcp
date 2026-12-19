@@ -22,6 +22,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 import bookoo_proto as bk
+import cloud
 import db
 import phases as ph
 import wrapped as wr
@@ -178,6 +179,10 @@ def reprocess(brew_id: int | None = None) -> int:
 def brew_out(d: dict) -> dict:
     d = {k: v for k, v in d.items() if v is not None and not k.endswith("_id")}
     d["started_local"] = local(d.get("started_at"))
+    if cloud.URL:
+        d.setdefault("cloud_synced_at", None)    # null: not in the cloud yet, or changed since
+    else:
+        d.pop("cloud_synced_at", None)           # says nothing while the cloud copy is off
     out = d.get("metrics", {}).get("yield_g") or d.get("metrics", {}).get("total_water_g")
     if d.get("dose_g") and out:
         d["ratio"] = f"1:{out / d['dose_g']:.2f}"
@@ -186,7 +191,12 @@ def brew_out(d: dict) -> dict:
 
 # ---------------------------------------------------------------- MCP
 
-scale = Scale(on_brew=lambda started, samples: asyncio.to_thread(save_brew, started, samples),
+async def on_brew(started_at: str, samples: list) -> None:
+    await asyncio.to_thread(save_brew, started_at, samples)
+    cloud.push(started_at)
+
+
+scale = Scale(on_brew=on_brew,
               address=os.environ.get("BREWD_SCALE_ADDRESS"))
 
 mcp = MCPServer(
@@ -394,7 +404,8 @@ async def list_brews(limit: int = 15, since: str | None = None, method: str | No
 @mcp.tool()
 async def get_brew(brew_id: int | None = None, curve_points: int = 30) -> dict:
     """One brew in full: metrics, phases, recipe adherence and a downsampled weight curve.
-    Omit brew_id for the latest brew."""
+    Omit brew_id for the latest brew. cloud_synced_at, when present, is when the cloud copy was
+    last brought up to date; null means it isn't uploaded or has changed since."""
     with db.tx() as con:
         r = con.execute(db.BREW_SELECT + (" WHERE b.id = ?" if brew_id else " ORDER BY b.started_at DESC LIMIT 1"),
                         (brew_id,) if brew_id else ()).fetchone()
@@ -454,7 +465,10 @@ async def clean_brew(brew_id: int | None = None, ranges: list[dict] | None = Non
             params["excluded_ranges"] = keep
         con.execute("UPDATE brews SET params = ? WHERE id = ?",
                     (json.dumps(params) if params else None, brew_id))
-    reprocess(brew_id)
+    try:
+        reprocess(brew_id)
+    finally:
+        cloud.push(brew["started_at"])          # params are saved either way
     after = await get_brew(brew_id, curve_points=0)
     with db.tx() as con:
         raw = con.execute("SELECT count(*) c FROM samples WHERE brew_id = ?", (brew_id,)).fetchone()["c"]
@@ -477,6 +491,7 @@ async def delete_brew(brew_id: int) -> dict:
         n = con.execute("SELECT count(*) c FROM samples WHERE brew_id = ?", (brew_id,)).fetchone()["c"]
         con.execute("DELETE FROM brews WHERE id = ?", (brew_id,))      # samples/phases cascade
     log.info("deleted brew %s (%s)", brew_id, brew.get("started_at"))
+    cloud.push(brew["started_at"])                  # the brew is gone, so this deletes its copy
     return {"deleted": True, "brew_id": brew_id, "started_local": local(brew.get("started_at")),
             "method": brew.get("method"), "final_weight_g": brew.get("final_weight_g"),
             "samples_removed": n, "undo": "not possible — the samples are gone"}
@@ -514,8 +529,13 @@ async def annotate_brew(brew_id: int | None = None, method: str | None = None, r
         if sets:
             con.execute(f"UPDATE brews SET {', '.join(f'{k} = ?' for k in sets)} WHERE id = ?",
                         (*sets.values(), brew_id))
-    if method or recipe or dose_g:
-        reprocess(brew_id)
+        started = con.execute("SELECT started_at FROM brews WHERE id = ?", (brew_id,)).fetchone()
+    try:
+        if method or recipe or dose_g:
+            reprocess(brew_id)
+    finally:
+        if started:
+            cloud.push(started["started_at"])   # the annotation is saved either way
     return await get_brew(brew_id, curve_points=0)
 
 
@@ -584,7 +604,29 @@ async def brew_wrapped(period: Literal["1m", "3m", "1y"] = "1m") -> dict:
     when a figure rests on few."""
     # a thread, not the event loop: after a detector bump this re-derives a year of curves, and
     # the loop also carries the live BLE stream
-    return await asyncio.to_thread(_wrapped, period)
+    out = await asyncio.to_thread(_wrapped, period)
+    if ids := out["validation"]["reprocessed"]:
+        with db.tx() as con:
+            for r in con.execute(f"SELECT started_at FROM brews WHERE id IN ({','.join('?' * len(ids))})", ids):
+                cloud.push(r["started_at"])
+    return out
+
+
+@mcp.tool()
+async def sync_to_cloud(limit: int = 50) -> dict:
+    """Upload brews whose cloud copy is missing or out of date (cloud_synced_at null), oldest
+    first, up to `limit`. Only call it when the user asks to sync or back up to the cloud. Brews
+    saved before the cloud copy was set up count as not synced, so say how many remain."""
+    if not cloud.URL:
+        return {"error": "the cloud copy is off: set BREWD_MONGO_URL in brewd.env (README step 4)"}
+    q = "FROM brews WHERE cloud_synced_at IS NULL"
+    with db.tx() as con:
+        todo = [r["started_at"] for r in con.execute(
+            f"SELECT started_at {q} ORDER BY started_at LIMIT ?", (max(1, limit),))]
+    out = await cloud.sync_now(todo)
+    with db.tx() as con:
+        out["remaining"] = con.execute(f"SELECT count(*) c {q}").fetchone()["c"]
+    return out
 
 
 @mcp.custom_route("/health", methods=["GET"])
