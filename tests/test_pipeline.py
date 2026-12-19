@@ -354,7 +354,7 @@ class FakeLibrary:
     def __init__(self, docs=None):
         self.docs = {} if docs is None else docs
 
-    def bulk_write(self, ops):
+    def bulk_write(self, ops, ordered=True):
         for op in ops:
             self.docs[op._filter["_id"]] = op._doc
 
@@ -697,3 +697,34 @@ def test_brewing_with_a_new_bean_backs_it_up(brewd, monkeypatch):
         await _settle()
     asyncio.run(flow())
     assert "bean:Brand New Bean" in lib.docs
+
+
+def test_a_rejected_library_item_does_not_block_the_rest(brewd, monkeypatch):
+    import cloud
+    import sim
+    from pymongo.errors import BulkWriteError
+
+    class Rejects(FakeLibrary):
+        def bulk_write(self, ops, ordered):
+            assert not ordered
+            ok = [op for op in ops if op._filter["_id"] != "bean:Bad"]
+            super().bulk_write(ok)
+            if len(ok) < len(ops):
+                i = next(i for i, op in enumerate(ops) if op._filter["_id"] == "bean:Bad")
+                raise BulkWriteError({"writeErrors": [{"index": i, "errmsg": "rejected"}]})
+    lib = Rejects()
+    brews = FakeBrews()
+    monkeypatch.setattr(cloud, "URL", "mongodb://test")
+    monkeypatch.setattr(cloud, "_collection", lambda: brews)
+    monkeypatch.setattr(cloud, "_library", lambda: lib)
+    brewd.save_brew("2026-12-02T09:00:00+00:00", sim.run_session("espresso")[1])
+
+    async def flow():
+        await brewd.save_library_item("bean", "Bad")
+        await brewd.save_library_item("bean", "Good")
+        await _settle()
+        r = await brewd.sync_to_cloud()
+        assert r["synced"] == 1 and r["failed"][0]["library"]       # brews still go up
+    asyncio.run(flow())
+    assert "bean:Good" in lib.docs and "bean:Bad" not in lib.docs
+    assert "bean:Good" in cloud._library_sent and "bean:Bad" not in cloud._library_sent

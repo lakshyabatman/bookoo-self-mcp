@@ -112,9 +112,16 @@ def _sync_library() -> int:
     changed = [d for key, d in docs.items() if _library_sent.get(key) != d]
     if changed:
         from pymongo import ReplaceOne
+        from pymongo.errors import BulkWriteError
         synced_at = datetime.now(timezone.utc).isoformat()
-        _library().bulk_write([ReplaceOne({"_id": d["_id"]}, d | {"synced_at": synced_at}, upsert=True)
-                               for d in changed])
+        try:
+            # unordered: one rejected item mustn't hold back the rest
+            _library().bulk_write([ReplaceOne({"_id": d["_id"]}, d | {"synced_at": synced_at}, upsert=True)
+                                   for d in changed], ordered=False)
+        except BulkWriteError as e:
+            bad = {w["index"] for w in e.details.get("writeErrors", [])}
+            _library_sent.update((d["_id"], d) for i, d in enumerate(changed) if i not in bad)
+            raise
         _library_sent.update((d["_id"], d) for d in changed)
     return len(changed)
 
@@ -164,12 +171,14 @@ async def sync_now(started_ats: list[str]) -> dict:
     cloud is unreachable."""
     synced, failed = 0, []
     async with _lock:
+        library = 0
         try:
             library = await asyncio.to_thread(_sync_library)
         except Exception as e:  # noqa: BLE001 — report it, don't crash the tool
             log.warning("cloud copy of the library failed", exc_info=True)
-            return {"library_synced": 0, "synced": 0,
-                    "failed": [{"library": True, "error": f"{type(e).__name__}: {e}"[:200]}]}
+            failed.append({"library": True, "error": f"{type(e).__name__}: {e}"[:200]})
+            if _unreachable(e):
+                return {"library_synced": 0, "synced": 0, "failed": failed}
         for started_at in started_ats:
             try:
                 await asyncio.to_thread(_sync, started_at)
