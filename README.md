@@ -15,8 +15,8 @@ Bookoo ──BLE──▶ brewd (Pi: SQLite + MCP on 127.0.0.1:8765) ◀── T
 cd ~ && unzip brewd.zip && cd brewd
 bash install.sh
 ```
-This sets up a venv, generates a token in `brewd.env`, installs the `brewd` systemd service
-and a nightly DB backup. It ends with `{"ok":true,"scale_connected":...}` and prints your token.
+This sets up a venv, generates a token in `brewd.env` and installs the `brewd` systemd service.
+It ends with `{"ok":true,"scale_connected":...}` and prints your token.
 
 Close the BOOKOO phone app and wake the scale. Within ~15 s:
 ```bash
@@ -91,8 +91,12 @@ Brew once and check the brew appears in the cluster's **Data Explorer**. If it d
 update the firewall rule. While the cloud is unreachable, uploads are skipped for a minute at a time
 rather than retried, and a brew deleted then keeps its cloud copy. `get_brew`/`list_brews` show
 `cloud_synced_at` (null = not uploaded or changed since); ask Claude to *"sync my brews to the
-cloud"* to upload those, including brews from before this was set up. A free cluster pauses after 60
-days with no activity.
+cloud"* to upload those, including brews from before this was set up. If a brew is gone from the
+Pi, `get_brew` with its id reads the cloud copy instead (marked `source: "cloud"`). A free cluster
+pauses after 60 days with no activity.
+
+This replaces the old nightly local backup. On a Pi installed before, remove its cron job once:
+`crontab -l | grep -v brews.db | crontab -` (re-running `install.sh` does the same).
 
 ## Daily use (just talk to Claude)
 
@@ -143,5 +147,6 @@ journalctl -u brewd -n 100         # logs
 ~/brewd/.venv/bin/python ~/brewd/brewd.py --reprocess   # re-run phase detection after improving phases.py
 sqlite3 ~/brewd/brews.db 'select id, started_at, method, metrics from brews order by id desc limit 5'
 ```
-Backups: `~/brewd/backups/` (nightly, 14 days). The token lives in `~/brewd/brewd.env`.
+Backups: each brew is copied to Azure DocumentDB (step 4); there is no local backup any more, so
+without step 4 nothing is backed up, and recipes and the bean/water/gear library aren't yet. The token lives in `~/brewd/brewd.env`.
 Rotate it by editing the file, restarting, and updating the header in Claude.

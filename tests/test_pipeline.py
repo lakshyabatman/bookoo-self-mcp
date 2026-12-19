@@ -333,6 +333,20 @@ class FakeBrews:
         self.docs.pop(flt["_id"], None)
 
 
+class SearchableBrews(FakeBrews):
+    def find(self, flt):
+        hits = [d for k, d in self.docs.items() if all((k if f == "_id" else d.get(f)) == v
+                                                         for f, v in flt.items())]
+
+        class Cursor(list):
+            def sort(self, key, direction):
+                return Cursor(sorted(self, key=lambda d: d[key], reverse=direction < 0))
+
+            def limit(self, n):
+                return self[:n]
+        return Cursor(hits)
+
+
 async def _settle():
     import cloud
     await asyncio.gather(*cloud._tasks)
@@ -556,3 +570,74 @@ def test_sync_to_cloud_stops_when_offline(brewd, monkeypatch):
     r = asyncio.run(brewd.sync_to_cloud())
     assert len(calls) == 1 and r["synced"] == 0 and r["remaining"] == 3
     assert "ServerSelectionTimeoutError" in r["failed"][0]["error"]
+
+
+def test_get_brew_falls_back_to_the_cloud_copy(brewd, monkeypatch):
+    import cloud
+    import sim
+
+    fake = SearchableBrews()
+    monkeypatch.setattr(cloud, "URL", "mongodb://test")
+    monkeypatch.setattr(cloud, "_collection", lambda: fake)
+    started = "2026-12-02T09:00:00+00:00"
+
+    async def flow():
+        await brewd.on_brew(started, sim.with_spike(sim.run_session("v60")[1], 150))
+        await _settle()
+        bid = (await brewd.get_brew(curve_points=0))["id"]
+        await brewd.clean_brew(bid, auto=True)
+        await _settle()
+        local = await brewd.get_brew(bid)
+        kept = dict(fake.docs[started])
+        await brewd.delete_brew(bid)                     # gone locally and, here, from the cloud
+        await _settle()
+        assert (await brewd.get_brew(bid)) == {"error": "no such brew"}
+        fake.docs[started] = kept                        # a cloud copy outlives the local brew
+        remote = await brewd.get_brew(bid)
+        assert remote["source"] == "cloud" and remote["former_id"] == bid and "id" not in remote
+        assert remote["synced_at"] and "cloud_synced_at" not in remote
+        for k in ("method", "metrics", "phases", "excluded_ranges", "curve", "started_local"):
+            assert remote[k] == local[k], k
+        assert "suspects" not in remote                  # exclusions applied as on the Pi
+    asyncio.run(flow())
+
+
+def test_get_brew_cloud_lookup_failure_is_reported(brewd, monkeypatch):
+    import cloud
+
+    def offline():
+        raise ConnectionError("no route to host")
+    monkeypatch.setattr(cloud, "URL", "mongodb://test")
+    monkeypatch.setattr(cloud, "_collection", offline)
+    r = asyncio.run(brewd.get_brew(999))
+    assert "cloud lookup failed" in r["error"]
+    fake = SearchableBrews()
+    fake.docs["2026-12-01T09:00:00+00:00"] = {"brew_id": 999}       # edited by hand: no samples
+    monkeypatch.setattr(cloud, "_collection", lambda: fake)
+    assert "cloud lookup failed" in asyncio.run(brewd.get_brew(999))["error"]
+    monkeypatch.setattr(cloud, "URL", "")
+    assert asyncio.run(brewd.get_brew(999)) == {"error": "no such brew"}
+
+
+def test_cloud_fallback_asks_when_an_id_was_reused(brewd, monkeypatch):
+    import cloud
+    import sim
+    fake = SearchableBrews()
+    monkeypatch.setattr(cloud, "URL", "mongodb://test")
+    monkeypatch.setattr(cloud, "_collection", lambda: fake)
+
+    async def flow():
+        for started in ("2026-12-01T09:00:00+00:00", "2026-12-02T09:00:00+00:00"):
+            await brewd.on_brew(started, sim.run_session("espresso")[1])
+            await _settle()
+            bid = (await brewd.get_brew(curve_points=0))["id"]
+            kept = dict(fake.docs[started])
+            await brewd.delete_brew(bid)               # the next brew reuses the freed id
+            await _settle()
+            fake.docs[started] = kept                  # but the cloud copy outlived it
+        r = await brewd.get_brew(bid)
+        assert [c["started_at"] for c in r["candidates"]] == ["2026-12-02T09:00:00+00:00",
+                                                              "2026-12-01T09:00:00+00:00"]
+        picked = await brewd.get_brew(started_at="2026-12-01T09:00:00+00:00", curve_points=0)
+        assert picked["source"] == "cloud" and picked["started_at"] == "2026-12-01T09:00:00+00:00"
+    asyncio.run(flow())

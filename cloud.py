@@ -6,7 +6,7 @@ the brew's current state is pushed in the background, once: a failure is logged,
 and the brew stays safe in SQLite. With BREWD_MONGO_URL unset, nothing is pushed.
 `brewd.py --reprocess` runs without the service, so it doesn't push: re-derived metrics reach the
 cloud with that brew's next change. A failed delete leaves the cloud copy behind.
-Library items (bean details, recipe steps) are backed up separately, not embedded here.
+Library items (bean details, recipe steps) aren't part of a brew's document.
 """
 from __future__ import annotations
 
@@ -101,6 +101,13 @@ async def _push(started_at: str) -> None:
             log.warning("cloud copy of brew %s failed", started_at, exc_info=True)
             if _unreachable(e):
                 _down_until = time.monotonic() + DOWN_S
+
+
+def find_brews(brew_id: int | None = None, started_at: str | None = None) -> list[dict]:
+    """Cloud copies by local id or by start time. Local ids get reused (a deleted latest brew, a
+    rebuilt database), so an id can match several brews."""
+    flt = {"_id": started_at} if started_at else {"brew_id": brew_id}
+    return list(_collection().find(flt).sort("_id", -1).limit(10))
 
 
 async def sync_now(started_ats: list[str]) -> dict:
